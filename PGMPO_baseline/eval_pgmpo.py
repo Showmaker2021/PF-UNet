@@ -112,7 +112,7 @@ def eval_dataset(
                 bit_vector=z_eval,
             )
             if eval_mode == "greedy":
-                action_envs = greedy_select_action(pi)
+                action_envs, _ = greedy_select_action(pi)
             else:
                 action_envs, _ = sample_action(pi)
             state, _, done = env.step(actions=action_envs.cpu().numpy())
