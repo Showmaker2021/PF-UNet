@@ -41,9 +41,6 @@ for sz in "10 5" "20 5" "15 10" "20 10"; do
   if [ "$TAG" = "10x5" ]; then
     DATASETS=(
       "data/FJSP/TNNLS/SD1/10x5"
-      "data/FJSP/TNNLS/SD1/20x5"
-      "data/FJSP/TNNLS/SD1/15x10"
-      "data/FJSP/TNNLS/SD1/20x10"
       "data/FJSP/TNNLS/SD1/30x10"
       "data/FJSP/TNNLS/SD1/40x10"
       "data/FJSP/TNNLS/BenchData/Brandimarte"
