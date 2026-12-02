@@ -40,6 +40,7 @@ def evaluate_matsched(
     level: Optional[int] = 3,
     tau: Optional[Tuple[float, float]] = None,
     greedy: bool = True,
+    sample_times: int = 1,
     K: int = 2,
     metric: str = "norm_entropy",
     device: Optional[torch.device | str] = None,
@@ -50,6 +51,7 @@ def evaluate_matsched(
         device = next(model.parameters()).device
     device = torch.device(device)
     model.eval()
+    use_greedy = greedy and (sample_times <= 1)
 
     all_scores: List[np.ndarray] = []
     level_counts = torch.zeros(4, dtype=torch.long)  # indices 1,2,3
@@ -58,16 +60,28 @@ def evaluate_matsched(
     total_flops = 0
 
     for inst_num, j_arr, o_arr, d_arr, dep_arr, conn_arr in zip(*dataset):
+        if sample_times > 1:
+            j_run = np.repeat(j_arr, sample_times, axis=0)
+            o_run = np.repeat(o_arr, sample_times, axis=0)
+            d_run = np.repeat(d_arr, sample_times, axis=0)
+            dep_run = np.repeat(dep_arr, sample_times, axis=0)
+            conn_run = np.repeat(conn_arr, sample_times, axis=0)
+            run_num = inst_num * sample_times
+        else:
+            j_run, o_run, d_run, dep_run, conn_run = j_arr, o_arr, d_arr, dep_arr, conn_arr
+            run_num = inst_num
+
+        group_scores: List[np.ndarray] = []
         ep = 0
-        while ep < inst_num:
-            bs = min(batch_size, inst_num - ep)
+        while ep < run_num:
+            bs = min(batch_size, run_num - ep)
             env.load_data(
                 bs,
-                j_arr[ep : ep + bs],
-                o_arr[ep : ep + bs],
-                d_arr[ep : ep + bs],
-                dep_arr[ep : ep + bs],
-                conn_arr[ep : ep + bs],
+                j_run[ep : ep + bs],
+                o_run[ep : ep + bs],
+                d_run[ep : ep + bs],
+                dep_run[ep : ep + bs],
+                conn_run[ep : ep + bs],
             )
             env.reset_state()
 
@@ -85,7 +99,7 @@ def evaluate_matsched(
             while not done:
                 if tau is not None:
                     action, lv_used = act_adaptive(
-                        model, env, tau=tau, greedy=greedy, K=K, metric=metric, device=device
+                        model, env, tau=tau, greedy=use_greedy, K=K, metric=metric, device=device
                     )
                     for lv in (1, 2, 3):
                         level_counts[lv] += int((lv_used == lv).sum().item())
@@ -93,7 +107,7 @@ def evaluate_matsched(
                     inp = build_inputs(env, K=K, device=device)
                     logp, _ = model(inp, level=level)
                     p = logp.exp()
-                    pick = p.argmax(dim=-1) if greedy else torch.distributions.Categorical(probs=p).sample()
+                    pick = p.argmax(dim=-1) if use_greedy else torch.distributions.Categorical(probs=p).sample()
                     M = inp["elig"].shape[2]
                     action = to_env_action(pick // M, pick % M, inp["head_row"])
                     level_counts[level] += bs
@@ -107,9 +121,14 @@ def evaluate_matsched(
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             total_time += time.perf_counter() - t0
-            total_inst += bs
-            all_scores.append(state.finish_time.max(axis=1).max(axis=1))
+            group_scores.append(state.finish_time.max(axis=1).max(axis=1))
             ep += bs
+
+        total_inst += inst_num
+        grp = np.concatenate(group_scores, axis=0)
+        if sample_times > 1:
+            grp = grp.reshape(inst_num, sample_times).min(axis=1)
+        all_scores.append(grp)
 
     scores = np.concatenate(all_scores, axis=0)
     gap = float(np.mean((scores / baseline - 1.0) * 100.0)) if baseline is not None else None
@@ -228,6 +247,7 @@ if __name__ == "__main__":
     p.add_argument("--datasets", nargs="+", default=["data/FJSP/TNNLS/SD1/10x5", "data/FJSP/TNNLS/SD1/15x10"])
     p.add_argument("--batch_size", type=int, default=100)
     p.add_argument("--level", type=int, default=3)
+    p.add_argument("--sample_times", type=int, default=1, help="Number of stochastic samples per instance (best-of-N)")
     p.add_argument("--router_metric", choices=["norm_entropy", "margin", "top1"], default="norm_entropy")
     p.add_argument("--flops", action="store_true")
     args = p.parse_args()
@@ -263,10 +283,19 @@ if __name__ == "__main__":
                 ds, bl = load_fjsp_dataset_and_baseline(dpath)
             if args.mode == "matsched":
                 r = evaluate_matsched(
-                    model, env, ds, bl, batch_size=args.batch_size, level=args.level, device=device, measure_flops=args.flops
+                    model,
+                    env,
+                    ds,
+                    bl,
+                    batch_size=args.batch_size,
+                    level=args.level,
+                    sample_times=args.sample_times,
+                    device=device,
+                    measure_flops=args.flops,
                 )
                 gap_s = f"{r['gap']:.3f}%" if r["gap"] is not None else "N/A"
-                print(f"{dpath} [L{args.level}] | mk={r['makespan']:.3f} | gap={gap_s} | ms/inst={r['sec_per_inst']*1000:.3f}")
+                tag = f"S{args.sample_times}" if args.sample_times > 1 else "Greedy"
+                print(f"{dpath} [L{args.level}|{tag}] | mk={r['makespan']:.3f} | gap={gap_s} | ms/inst={r['sec_per_inst']*1000:.3f}")
             else:
                 grid = (
                     [(0.15, 0.25), (0.30, 0.40), (0.45, 0.55), (0.60, 0.70), (0.75, 0.85)]
