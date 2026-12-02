@@ -33,9 +33,9 @@ def load_baseline(data_dir: Path) -> Optional[np.ndarray]:
             return None
         bench_map = {
             "Brandimarte": "Brandimarte",
-            "Hurink_edata": "edata",
-            "Hurink_rdata": "rdata",
-            "Hurink_vdata": "vdata",
+            "Hurink_edata": "Hurink_edata",
+            "Hurink_rdata": "Hurink_rdata",
+            "Hurink_vdata": "Hurink_vdata",
         }
         target = bench_map.get(bname)
         if target is None:
