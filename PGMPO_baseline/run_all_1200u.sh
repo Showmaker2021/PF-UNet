@@ -72,14 +72,6 @@ for sz in "10 5" "20 5" "15 10" "20 10"; do
     --datasets "${DATASETS[@]}" \
     --eval_mode greedy \
     --bit_dim "$BIT_DIM" 2>&1 | tee -a "$LOG_FILE"
-
-  echo ">>> [SD1 ${TAG}] Sampling-100 Eval ($CKPT)..." | tee -a "$LOG_FILE"
-  python PGMPO_baseline/eval_pgmpo.py \
-    --ckpt "$CKPT" \
-    --datasets "${DATASETS[@]}" \
-    --eval_mode sampling \
-    --sample_times 100 \
-    --bit_dim "$BIT_DIM" 2>&1 | tee -a "$LOG_FILE"
 done
 
 # -------------------------
@@ -118,14 +110,6 @@ for sz in "10 5" "20 5" "15 10" "20 10"; do
     --ckpt "$CKPT" \
     --datasets "${DATASETS[@]}" \
     --eval_mode greedy \
-    --bit_dim "$BIT_DIM" 2>&1 | tee -a "$LOG_FILE"
-
-  echo ">>> [SD2 ${TAG}] Sampling-100 Eval ($CKPT)..." | tee -a "$LOG_FILE"
-  python PGMPO_baseline/eval_pgmpo.py \
-    --ckpt "$CKPT" \
-    --datasets "${DATASETS[@]}" \
-    --eval_mode sampling \
-    --sample_times 100 \
     --bit_dim "$BIT_DIM" 2>&1 | tee -a "$LOG_FILE"
 done
 
