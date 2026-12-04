@@ -12,23 +12,26 @@ LOG_FILE="MatSched/matshed_all_sampling${SAMPLE_TIMES}.log"
 echo "=== MatSched-Net Sampling-${SAMPLE_TIMES} Evaluation (All 3 Levels) ===" | tee -a "$LOG_FILE"
 
 resolve_ckpt() {
-  local NAME="$1"
-  if [ -f "MatSched/checkpoints/${NAME}/best.pt" ]; then
-    echo "MatSched/checkpoints/${NAME}/best.pt"
-  elif [ -f "MatSched/new_result/checkpoints/${NAME}/best.pt" ]; then
-    echo "MatSched/new_result/checkpoints/${NAME}/best.pt"
-  else
-    echo "MatSched/checkpoints/${NAME}/best.pt"
-  fi
+  local CANDIDATES="$1"
+  IFS='|' read -ra NAMES <<< "$CANDIDATES"
+  for NAME in "${NAMES[@]}"; do
+    for ROOT in "MatSched/checkpoints" "MatSched/new_result/checkpoints"; do
+      if [ -f "${ROOT}/${NAME}/best.pt" ]; then
+        echo "${ROOT}/${NAME}/best.pt"
+        return 0
+      fi
+    done
+  done
+  echo "MatSched/checkpoints/${NAMES[0]}/best.pt"
 }
 
 eval_ckpt_all_levels() {
   local LABEL="$1"
-  local CKPT_NAME="$2"
+  local CKPT_CANDIDATES="$2"
   shift 2
   local DATASETS=("$@")
   local CKPT
-  CKPT="$(resolve_ckpt "$CKPT_NAME")"
+  CKPT="$(resolve_ckpt "$CKPT_CANDIDATES")"
 
   if [ ! -f "$CKPT" ]; then
     echo "[SKIP] Missing checkpoint: $CKPT" | tee -a "$LOG_FILE"
@@ -50,7 +53,7 @@ eval_ckpt_all_levels() {
 # 1. SD1 Main Checkpoints
 # -------------------------
 eval_ckpt_all_levels "SD1 10x5" \
-  "sd1_10x5_kd_L2_400" \
+  "abl_full_10x5|sd1_10x5_kd_L2_400|sd1_10x5_kd_400" \
   "data/FJSP/TNNLS/SD1/10x5" \
   "data/FJSP/TNNLS/SD1/30x10" \
   "data/FJSP/TNNLS/SD1/40x10" \
@@ -64,7 +67,7 @@ eval_ckpt_all_levels "SD1 20x5" \
   "data/FJSP/TNNLS/SD1/20x5"
 
 eval_ckpt_all_levels "SD1 15x10" \
-  "sd1_15x10_ppo_kd_L2_400_v2" \
+  "sd1_15x10_ppo_kd_L2_400_v2|sd1_15x10_ppo_kd_L2_400" \
   "data/FJSP/TNNLS/SD1/15x10" \
   "data/FJSP/TNNLS/BenchData/Brandimarte" \
   "data/FJSP/TNNLS/BenchData/Hurink_edata" \
