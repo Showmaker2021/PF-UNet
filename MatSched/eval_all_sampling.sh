@@ -11,11 +11,24 @@ LOG_FILE="MatSched/matshed_all_sampling${SAMPLE_TIMES}.log"
 : > "$LOG_FILE"
 echo "=== MatSched-Net Sampling-${SAMPLE_TIMES} Evaluation (All 3 Levels) ===" | tee -a "$LOG_FILE"
 
+resolve_ckpt() {
+  local NAME="$1"
+  if [ -f "MatSched/checkpoints/${NAME}/best.pt" ]; then
+    echo "MatSched/checkpoints/${NAME}/best.pt"
+  elif [ -f "MatSched/new_result/checkpoints/${NAME}/best.pt" ]; then
+    echo "MatSched/new_result/checkpoints/${NAME}/best.pt"
+  else
+    echo "MatSched/checkpoints/${NAME}/best.pt"
+  fi
+}
+
 eval_ckpt_all_levels() {
   local LABEL="$1"
-  local CKPT="$2"
+  local CKPT_NAME="$2"
   shift 2
   local DATASETS=("$@")
+  local CKPT
+  CKPT="$(resolve_ckpt "$CKPT_NAME")"
 
   if [ ! -f "$CKPT" ]; then
     echo "[SKIP] Missing checkpoint: $CKPT" | tee -a "$LOG_FILE"
@@ -37,7 +50,7 @@ eval_ckpt_all_levels() {
 # 1. SD1 Main Checkpoints
 # -------------------------
 eval_ckpt_all_levels "SD1 10x5" \
-  "MatSched/new_result/checkpoints/sd1_10x5_kd_L2_400/best.pt" \
+  "sd1_10x5_kd_L2_400" \
   "data/FJSP/TNNLS/SD1/10x5" \
   "data/FJSP/TNNLS/SD1/30x10" \
   "data/FJSP/TNNLS/SD1/40x10" \
@@ -47,11 +60,11 @@ eval_ckpt_all_levels "SD1 10x5" \
   "data/FJSP/TNNLS/BenchData/Hurink_vdata"
 
 eval_ckpt_all_levels "SD1 20x5" \
-  "MatSched/new_result/checkpoints/sd1_20x5_ppo_kd_L2_400/best.pt" \
+  "sd1_20x5_ppo_kd_L2_400" \
   "data/FJSP/TNNLS/SD1/20x5"
 
 eval_ckpt_all_levels "SD1 15x10" \
-  "MatSched/new_result/checkpoints/sd1_15x10_ppo_kd_L2_400_v2/best.pt" \
+  "sd1_15x10_ppo_kd_L2_400_v2" \
   "data/FJSP/TNNLS/SD1/15x10" \
   "data/FJSP/TNNLS/BenchData/Brandimarte" \
   "data/FJSP/TNNLS/BenchData/Hurink_edata" \
@@ -59,7 +72,7 @@ eval_ckpt_all_levels "SD1 15x10" \
   "data/FJSP/TNNLS/BenchData/Hurink_vdata"
 
 eval_ckpt_all_levels "SD1 20x10" \
-  "MatSched/new_result/checkpoints/sd1_20x10_ppo_kd_L2_400_v1/best.pt" \
+  "sd1_20x10_ppo_kd_L2_400_v1" \
   "data/FJSP/TNNLS/SD1/20x10" \
   "data/FJSP/TNNLS/SD1/30x10" \
   "data/FJSP/TNNLS/SD1/40x10"
@@ -68,21 +81,21 @@ eval_ckpt_all_levels "SD1 20x10" \
 # 2. SD2 Main Checkpoints
 # -------------------------
 eval_ckpt_all_levels "SD2 10x5+mix" \
-  "MatSched/new_result/checkpoints/sd2_10x5_ppo_kd_L2_400_v1/best.pt" \
+  "sd2_10x5_ppo_kd_L2_400_v1" \
   "data/FJSP/TNNLS/SD2/10x5+mix" \
   "data/FJSP/TNNLS/SD2/30x10+mix" \
   "data/FJSP/TNNLS/SD2/40x10+mix"
 
 eval_ckpt_all_levels "SD2 20x5+mix" \
-  "MatSched/new_result/checkpoints/sd2_20x5_ppo_kd_L2_400_v1/best.pt" \
+  "sd2_20x5_ppo_kd_L2_400_v1" \
   "data/FJSP/TNNLS/SD2/20x5+mix"
 
 eval_ckpt_all_levels "SD2 15x10+mix" \
-  "MatSched/new_result/checkpoints/sd2_15x10_ppo_kd_L2_400_v1/best.pt" \
+  "sd2_15x10_ppo_kd_L2_400_v1" \
   "data/FJSP/TNNLS/SD2/15x10+mix"
 
 eval_ckpt_all_levels "SD2 20x10+mix" \
-  "MatSched/new_result/checkpoints/sd2_20x10_ppo_kd_L2_400/best.pt" \
+  "sd2_20x10_ppo_kd_L2_400" \
   "data/FJSP/TNNLS/SD2/20x10+mix" \
   "data/FJSP/TNNLS/SD2/30x10+mix" \
   "data/FJSP/TNNLS/SD2/40x10+mix"
