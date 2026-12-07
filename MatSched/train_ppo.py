@@ -411,7 +411,8 @@ def train(args: argparse.Namespace) -> None:
                 )
                 score_metric = res["gap"] if res["gap"] is not None else res["makespan"]
 
-            if score_metric < best_gap:
+            can_save_best = (not cfg["kd"]["enabled"]) or (args.fixed_width is not None) or (it >= cfg["kd"]["start_iter"])
+            if can_save_best and score_metric < best_gap:
                 best_gap = score_metric
                 torch.save({"model": model.state_dict(), "cfg": cfg, "iter": it}, save_dir / "best.pt")
 
