@@ -229,9 +229,9 @@ def train(args: argparse.Namespace) -> None:
             val_path = f"data/FFSP/Matnet/unrelated_10000_problems_444_job{args.num_jobs}_2_10.pt"
         else:
             val_path = (
-                f"data/FJSP/TNNLS/SD1/{args.num_jobs}x{args.num_machines}"
+                f"data/FJSP/TNNLS/data_train_vali/SD1/{args.num_jobs}x{args.num_machines}"
                 if is_sd1
-                else f"data/FJSP/TNNLS/SD2/{args.num_jobs}x{args.num_machines}+mix"
+                else f"data/FJSP/TNNLS/data_train_vali/SD2/{args.num_jobs}x{args.num_machines}+mix"
             )
     val_data, val_ref = None, None
     if val_path:
