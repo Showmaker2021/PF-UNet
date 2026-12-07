@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Train MatSched-Net ablation (--no_mid_out) on SD1: 20x5, 15x10, 20x10
+# Train MatSched-Net ablation (--no_mid_out) on SD1: 10x5, 20x5, 15x10, 20x10
 # using separate validation data (data_train_vali) and _v2 checkpoint paths.
 
 LOG_FILE="MatSched/abl_no_midout_sd1_v2.log"
@@ -10,6 +10,7 @@ LOG_FILE="MatSched/abl_no_midout_sd1_v2.log"
 echo "=== Training MatSched-Net no_midout on SD1 (v2, val=data_train_vali) ===" | tee -a "$LOG_FILE"
 
 for spec in \
+  "10 5 50" \
   "20 5 50" \
   "15 10 25" \
   "20 10 25"
