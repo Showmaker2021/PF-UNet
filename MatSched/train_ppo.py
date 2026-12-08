@@ -174,6 +174,8 @@ def train(args: argparse.Namespace) -> None:
     cfg["env"]["sd1"] = is_sd1
     cfg["env"]["max_processing_time"] = 20 if is_sd1 else 99
     cfg["model"]["K"] = args.K
+    cfg["model"]["dmax"] = args.dmax
+    cfg["model"]["head_dim"] = args.head_dim
     cfg["model"]["num_layers"] = args.num_layers
     cfg["model"]["ff_mult"] = args.ff_mult
     cfg["model"]["use_m2o"] = not args.no_m2o
@@ -428,6 +430,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num_jobs", type=int, default=10)
     p.add_argument("--num_machines", type=int, default=5)
     p.add_argument("--K", type=int, default=2)
+    p.add_argument("--dmax", type=int, default=128)
+    p.add_argument("--head_dim", type=int, default=16)
     p.add_argument("--num_layers", type=int, default=3)
     p.add_argument("--ff_mult", type=int, default=2)
     p.add_argument("--iters", type=int, default=200)

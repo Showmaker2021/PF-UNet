@@ -286,7 +286,10 @@ class MatSchedNet(nn.Module):
         fixed_width: Optional[int] = None,
     ) -> None:
         super().__init__()
+        if dmax % 4 != 0:
+            raise ValueError(f"dmax={dmax} must be divisible by 4 for 3 nested levels")
         self.dmax = dmax
+        self.level_widths = {1: dmax // 4, 2: dmax // 2, 3: dmax}
         self.num_layers = num_layers
         self.K = K
         self.ff_mult = ff_mult
@@ -326,8 +329,8 @@ class MatSchedNet(nn.Module):
         else:
             self.heads = nn.ModuleDict(
                 {
-                    "1": PairPolicyHead(32 if fixed_width is None else fixed_width),
-                    "2": PairPolicyHead(64 if fixed_width is None else fixed_width),
+                    "1": PairPolicyHead(self.level_widths[1] if fixed_width is None else fixed_width),
+                    "2": PairPolicyHead(self.level_widths[2] if fixed_width is None else fixed_width),
                     "3": PairPolicyHead(dmax),
                 }
             )
@@ -340,7 +343,7 @@ class MatSchedNet(nn.Module):
     def _level_dim(self, level: int) -> int:
         if self.fixed_width is not None:
             return self.fixed_width
-        return LEVEL_D[level]
+        return self.level_widths[level]
 
     def forward(
         self, inp: Dict[str, object], level: int = 3
