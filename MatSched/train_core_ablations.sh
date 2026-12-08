@@ -5,7 +5,9 @@ set -euo pipefail
 # using separate validation set (data_train_vali/SD1/10x5), and evaluate Greedy on Table-4 benchmarks.
 
 VAL_PATH="data/FJSP/TNNLS/data_train_vali/SD1/10x5"
-LOG_FILE="MatSched/abl_core_10x5.log"
+OUT_ROOT="MatSched/checkpoints/ablation_result"
+mkdir -p "$OUT_ROOT"
+LOG_FILE="${OUT_ROOT}/abl_core_10x5.log"
 EVAL_DATASETS=(
   "data/FJSP/TNNLS/SD1/10x5"
   "data/FJSP/TNNLS/SD1/30x10"
@@ -20,7 +22,7 @@ run_abl() {
   local NAME="$1"
   local EVAL_LV="$2"
   shift 2
-  local SAVE_DIR="MatSched/checkpoints/${NAME}"
+  local SAVE_DIR="${OUT_ROOT}/${NAME}"
 
   echo "" | tee -a "$LOG_FILE"
   echo ">>> [${NAME}] Training (extra flags: $*)..." | tee -a "$LOG_FILE"
