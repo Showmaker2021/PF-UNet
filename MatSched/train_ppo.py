@@ -6,6 +6,7 @@ import argparse
 import random
 import sys
 import time
+from collections import deque
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
@@ -245,6 +246,7 @@ def train(args: argparse.Namespace) -> None:
     save_dir = Path(args.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
     best_gap = float("inf")
+    val_history: deque[float] = deque(maxlen=3)
 
     train_level = 3
     gamma = args.gamma if args.gamma is not None else (0.99 if args.algo == "reinforce" else 1.0)
@@ -389,10 +391,10 @@ def train(args: argparse.Namespace) -> None:
                 m1, m2, m3 = [val_res[lv]["makespan"] for lv in (1, 2, 3)]
                 if g3 is not None:
                     print(f"  [VAL @ iter {it}] gap L1={g1:.2f}% L2={g2:.2f}% L3={g3:.2f}% | mk3={m3:.3f}")
-                    score_metric = g3
+                    raw_score = (g1 + g2 + g3) / 3.0
                 else:
                     print(f"  [VAL @ iter {it}] mk L1={m1:.3f} L2={m2:.3f} L3={m3:.3f}")
-                    score_metric = m3
+                    raw_score = (m1 + m2 + m3) / 3.0
             else:
                 res = evaluate_matsched(
                     model=model,
@@ -409,12 +411,20 @@ def train(args: argparse.Namespace) -> None:
                     f"  [VAL @ iter {it}] avg_mk={res['makespan']:.3f} | gap={gap_str} | "
                     f"time/inst={res['sec_per_inst']*1000:.2f}ms"
                 )
-                score_metric = res["gap"] if res["gap"] is not None else res["makespan"]
+                raw_score = res["gap"] if res["gap"] is not None else res["makespan"]
 
-            can_save_best = (not cfg["kd"]["enabled"]) or (args.fixed_width is not None) or (it > cfg["kd"]["start_iter"])
-            if can_save_best and score_metric < best_gap:
-                best_gap = score_metric
-                torch.save({"model": model.state_dict(), "cfg": cfg, "iter": it}, save_dir / "best.pt")
+            val_history.append(float(raw_score))
+            smooth_score = sum(val_history) / len(val_history)
+            min_best_iter = args.iters // 2
+            if cfg["kd"]["enabled"] and args.fixed_width is None:
+                min_best_iter = max(min_best_iter, min(cfg["kd"]["start_iter"] + 100, args.iters))
+            if it >= min_best_iter and smooth_score < best_gap:
+                best_gap = smooth_score
+                torch.save(
+                    {"model": model.state_dict(), "cfg": cfg, "iter": it, "smooth_score": smooth_score},
+                    save_dir / "best.pt",
+                )
+                print(f"  [BEST @ iter {it}] smooth_score={smooth_score:.3f} (raw={raw_score:.3f})")
 
     torch.save({"model": model.state_dict(), "cfg": cfg, "iter": args.iters}, save_dir / "last.pt")
 
