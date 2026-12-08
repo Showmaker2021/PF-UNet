@@ -50,9 +50,9 @@ run_abl "abl_core_kd_start1_10x5"  3 --num_layers 2 --enable_kd --kd_start_iter 
 run_abl "abl_core_layer1_10x5"     3 --num_layers 1 --enable_kd
 run_abl "abl_core_layer3_10x5"     3 --num_layers 3 --enable_kd
 
-# 2. Standalone Matryoshka Baselines (d=32, d=64)
-run_abl "abl_core_standalone_d32_10x5" 1 --num_layers 2 --fixed_width 32
-run_abl "abl_core_standalone_d64_10x5" 2 --num_layers 2 --fixed_width 64
+# 2. Standalone Matryoshka Baselines (d=32, d=64) -- always eval with --level 3 because fixed_width trains heads["3"]
+run_abl "abl_core_standalone_d32_10x5" 3 --num_layers 2 --fixed_width 32
+run_abl "abl_core_standalone_d64_10x5" 3 --num_layers 2 --fixed_width 64
 
 # 3. Also evaluate Full Core (v2) at L1, L2, L3 if already trained
 FULL_CKPT="MatSched/checkpoints/abl_no_midout_sd1_10x5_v2/best.pt"
