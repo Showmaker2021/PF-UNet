@@ -108,7 +108,7 @@ def prune_matsched(src: MatSchedNet, target_d: int, head_dim: int = 8, ff_mult: 
             for fname in ("ffn_core", "ffn_mach"):
                 s_f, d_f = getattr(s_lyr, fname), getattr(d_lyr, fname)
                 h_scores = s_f.fc1.weight[:, idx].abs().sum(dim=1) + s_f.fc2.weight[idx, :].abs().sum(dim=0)
-                h_idx = torch.topk(h_scores, k=d_f.fc1.out_features, largest=True).indices.sort().values
+                h_idx = torch.topk(h_scores, k=d_f.fc1.weight.shape[0], largest=True).indices.sort().values
                 d_f.fc1.weight.copy_(s_f.fc1.weight[h_idx][:, idx])
                 d_f.fc1.bias.copy_(s_f.fc1.bias[h_idx])
                 d_f.fc2.weight.copy_(s_f.fc2.weight[idx][:, h_idx])
