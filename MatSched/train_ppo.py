@@ -100,7 +100,13 @@ def ppo_step_loss(
         "kl2": 0.0,
     }
 
-    if kd_cfg and kd_cfg.get("enabled", False) and train_level == 3:
+    if kd_cfg and kd_cfg.get("slimmable_rl", False) and train_level == 3:
+        for lv in (1, 2):
+            logp_k, _ = model(inp, level=lv)
+            pg_k = _ppo_pg_loss(logp_k, action, old_logp, adv, ppo_cfg["clip_range"])
+            ent_k = masked_entropy(logp_k, elig_flat)
+            total = total + (pg_k - ppo_cfg["entropy_coef"] * ent_k)
+    elif kd_cfg and kd_cfg.get("enabled", False) and train_level == 3:
         teacher = logp_main.detach()
         kd_mode = kd_cfg.get("mode", "kl")
         for lv, beta_key, stat_key in ((1, "beta1", "kl1"), (2, "beta2", "kl2")):
@@ -137,7 +143,13 @@ def reinforce_step_loss(
     total = pg_loss
 
     stats = {"pg": float(pg_loss.item()), "vf": 0.0, "ent": float(ent.item()), "kl1": 0.0, "kl2": 0.0}
-    if kd_cfg and kd_cfg.get("enabled", False) and train_level == 3:
+    if kd_cfg and kd_cfg.get("slimmable_rl", False) and train_level == 3:
+        for lv in (1, 2):
+            logp_k, _ = model(inp, level=lv)
+            pg_k = _ppo_pg_loss(logp_k, action, old_logp, adv, ppo_cfg["clip_range"])
+            ent_k = masked_entropy(logp_k, elig_flat)
+            total = total + (pg_k - ppo_cfg["entropy_coef"] * ent_k)
+    elif kd_cfg and kd_cfg.get("enabled", False) and train_level == 3:
         teacher = logp_main.detach()
         w_tok = float(mb["action"].shape[0]) / float(max(total_transitions, 1))
         for lv, beta_key, stat_key in ((1, "beta1", "kl1"), (2, "beta2", "kl2")):
@@ -185,6 +197,8 @@ def train(args: argparse.Namespace) -> None:
     cfg["model"]["use_out_ffn"] = args.use_out_ffn
     cfg["model"]["shared_head"] = args.shared_head
     cfg["model"]["fixed_width"] = args.fixed_width
+    if args.slimmable_concat:
+        cfg["model"]["use_concat_fusion"] = True
     cfg["ppo"]["episodes_per_iter"] = args.episodes_per_iter
     cfg["ppo"]["rollout_batch_size"] = args.batch_size
     cfg["ppo"]["minibatch_size"] = args.minibatch_size
@@ -192,6 +206,7 @@ def train(args: argparse.Namespace) -> None:
     cfg["ppo"]["lr_min"] = args.lr_min
     cfg["ppo"]["use_bf16"] = not args.no_bf16
     cfg["kd"]["enabled"] = args.enable_kd
+    cfg["kd"]["slimmable_rl"] = args.slimmable_rl
     cfg["kd"]["mode"] = args.kd_mode
     cfg["kd"]["beta1"] = args.beta1
     cfg["kd"]["beta2"] = args.beta2
@@ -304,7 +319,11 @@ def train(args: argparse.Namespace) -> None:
                     opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
                         loss, stats = ppo_step_loss(
-                            model, mb, cfg, train_level=train_level, kd_cfg=cfg["kd"] if kd_active else None
+                            model,
+                            mb,
+                            cfg,
+                            train_level=train_level,
+                            kd_cfg=cfg["kd"] if (kd_active or cfg["kd"].get("slimmable_rl", False)) else None,
                         )
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(model.parameters(), cfg["ppo"]["grad_clip"])
@@ -374,7 +393,7 @@ def train(args: argparse.Namespace) -> None:
             )
 
         if val_data is not None and (it % args.val_every == 0 or it == args.iters):
-            if cfg["kd"]["enabled"] and args.fixed_width is None:
+            if (cfg["kd"]["enabled"] or cfg["kd"].get("slimmable_rl", False)) and args.fixed_width is None:
                 val_res = {}
                 for lv in (1, 2, 3):
                     val_res[lv] = evaluate_matsched(
@@ -457,6 +476,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--use_pair_ffn", action="store_true")
     p.add_argument("--use_out_ffn", action="store_true")
     p.add_argument("--shared_head", action="store_true")
+    p.add_argument("--slimmable_concat", action="store_true", help="Standard slimmable concat fusion instead of NTriLinear")
+    p.add_argument("--slimmable_rl", action="store_true", help="Train all 3 widths directly with RL (no KD)")
     p.add_argument("--fixed_width", type=int, default=None)
     p.add_argument("--init_ckpt", type=str, default=None)
     p.add_argument("--val_path", type=str, default=None)

@@ -60,26 +60,46 @@ class DeepSetsTail(nn.Module):
 
 
 class PairMLP(nn.Module):
-    """Prefix-safe residual MLP over (core_j, mach_i, pair_ji)."""
+    """Prefix-safe residual MLP over (core_j, mach_i, pair_ji), or concat baseline."""
 
-    def __init__(self, dmax: int = 128) -> None:
+    def __init__(self, dmax: int = 128, use_concat_fusion: bool = False) -> None:
         super().__init__()
-        self.tri = NTriLinear(dmax, dmax)
+        self.use_concat_fusion = use_concat_fusion
+        if use_concat_fusion:
+            self.cat_fc = nn.Linear(3 * dmax, dmax)
+        else:
+            self.tri = NTriLinear(dmax, dmax)
         self.out = NLinear(dmax, dmax)
 
     def forward(self, core: torch.Tensor, mach: torch.Tensor, pair: torch.Tensor, d: int) -> torch.Tensor:
+        if self.use_concat_fusion:
+            B, J, M, _ = pair.shape
+            c = core[:, :, None, :d].expand(B, J, M, d)
+            m = mach[:, None, :, :d].expand(B, J, M, d)
+            h = F.linear(torch.cat([c, m, pair[..., :d]], dim=-1), self.cat_fc.weight[:d, : 3 * d], self.cat_fc.bias[:d])
+            return self.out(F.gelu(h), d, d)
         return self.out(F.gelu(self.tri(core, mach, pair, d, d)), d, d)
 
 
 class PairPolicyHead(nn.Module):
-    """Prefix-safe scoring head over (core_j, mach_i, pair_ji) -> scalar logit."""
+    """Prefix-safe scoring head over (core_j, mach_i, pair_ji) -> scalar logit, or concat baseline."""
 
-    def __init__(self, dmax: int = 128) -> None:
+    def __init__(self, dmax: int = 128, use_concat_fusion: bool = False) -> None:
         super().__init__()
-        self.tri = NTriLinear(dmax, dmax)
+        self.use_concat_fusion = use_concat_fusion
+        if use_concat_fusion:
+            self.cat_fc = nn.Linear(3 * dmax, dmax)
+        else:
+            self.tri = NTriLinear(dmax, dmax)
         self.out = NLinear(dmax, 1)
 
     def forward(self, core: torch.Tensor, mach: torch.Tensor, pair: torch.Tensor, d: int) -> torch.Tensor:
+        if self.use_concat_fusion:
+            B, J, M, _ = pair.shape
+            c = core[:, :, None, :d].expand(B, J, M, d)
+            m = mach[:, None, :, :d].expand(B, J, M, d)
+            h = F.linear(torch.cat([c, m, pair[..., :d]], dim=-1), self.cat_fc.weight[:d, : 3 * d], self.cat_fc.bias[:d])
+            return self.out(F.gelu(h), d, 1).squeeze(-1)
         return self.out(F.gelu(self.tri(core, mach, pair, d, d)), d, 1).squeeze(-1)
 
 
@@ -96,6 +116,7 @@ class MatSchedBlock(nn.Module):
         use_cc: bool = True,
         use_pair_ffn: bool = False,
         use_out_ffn: bool = False,
+        use_concat_fusion: bool = False,
     ) -> None:
         super().__init__()
         self.use_m2o = use_m2o
@@ -121,7 +142,7 @@ class MatSchedBlock(nn.Module):
         self.norm_core_p = NRMSNorm(dmax)
         self.norm_mach_p = NRMSNorm(dmax)
         self.norm_pair_p = NRMSNorm(dmax)
-        self.pair_mlp = PairMLP(dmax)
+        self.pair_mlp = PairMLP(dmax, use_concat_fusion=use_concat_fusion)
 
         self.norm_core_c2p = NRMSNorm(dmax)
         self.norm_pair_c2p = NRMSNorm(dmax)
@@ -284,6 +305,7 @@ class MatSchedNet(nn.Module):
         use_out_ffn: bool = False,
         shared_head: bool = False,
         fixed_width: Optional[int] = None,
+        use_concat_fusion: bool = False,
     ) -> None:
         super().__init__()
         if dmax % 4 != 0:
@@ -315,6 +337,7 @@ class MatSchedNet(nn.Module):
                     use_cc=use_cc,
                     use_pair_ffn=use_pair_ffn,
                     use_out_ffn=use_out_ffn,
+                    use_concat_fusion=use_concat_fusion,
                 )
                 for _ in range(num_layers)
             ]
@@ -325,13 +348,13 @@ class MatSchedNet(nn.Module):
         self.norm_pair_out = NRMSNorm(dmax)
 
         if shared_head:
-            self.head = PairPolicyHead(dmax)
+            self.head = PairPolicyHead(dmax, use_concat_fusion=use_concat_fusion)
         else:
             self.heads = nn.ModuleDict(
                 {
-                    "1": PairPolicyHead(self.level_widths[1] if fixed_width is None else fixed_width),
-                    "2": PairPolicyHead(self.level_widths[2] if fixed_width is None else fixed_width),
-                    "3": PairPolicyHead(dmax),
+                    "1": PairPolicyHead(self.level_widths[1] if fixed_width is None else fixed_width, use_concat_fusion=use_concat_fusion),
+                    "2": PairPolicyHead(self.level_widths[2] if fixed_width is None else fixed_width, use_concat_fusion=use_concat_fusion),
+                    "3": PairPolicyHead(dmax, use_concat_fusion=use_concat_fusion),
                 }
             )
 
