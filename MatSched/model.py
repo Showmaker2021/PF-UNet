@@ -369,9 +369,13 @@ class MatSchedNet(nn.Module):
         return self.level_widths[level]
 
     def forward(
-        self, inp: Dict[str, object], level: int = 3
+        self,
+        inp: Dict[str, object],
+        level: int = 3,
+        width_override: Optional[int] = None,
+        head_level: Optional[int] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        d = self._level_dim(level)
+        d = width_override if width_override is not None else self._level_dim(level)
         core_f = inp["core_f"]
         mach_f = inp["mach_f"]
         pair_f = inp["pair_f"]
@@ -427,7 +431,8 @@ class MatSchedNet(nn.Module):
         m_out = self.norm_mach_out(mach, d)
         p_out = self.norm_pair_out(pair, d) * el_f
 
-        head_mod = self.head if self.shared_head else self.heads[str(level)]
+        hl = head_level if head_level is not None else level
+        head_mod = self.head if self.shared_head else self.heads[str(hl)]
         score = head_mod(c_out, m_out, p_out, d)  # (B, J, M)
         score = score.masked_fill(~elig, float("-inf"))
         logp = F.log_softmax(score.flatten(1), dim=-1)  # (B, J*M)

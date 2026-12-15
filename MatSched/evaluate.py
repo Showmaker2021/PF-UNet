@@ -45,6 +45,8 @@ def evaluate_matsched(
     metric: str = "norm_entropy",
     device: Optional[torch.device | str] = None,
     measure_flops: bool = False,
+    width_override: Optional[int] = None,
+    head_level: Optional[int] = None,
 ) -> Dict[str, object]:
     """Evaluate MatSchedNet at fixed `level` or adaptive router (`tau != None`)."""
     if device is None:
@@ -105,7 +107,7 @@ def evaluate_matsched(
                         level_counts[lv] += int((lv_used == lv).sum().item())
                 else:
                     inp = build_inputs(env, K=K, device=device)
-                    logp, _ = model(inp, level=level)
+                    logp, _ = model(inp, level=level, width_override=width_override, head_level=head_level)
                     p = logp.exp()
                     pick = p.argmax(dim=-1) if use_greedy else torch.distributions.Categorical(probs=p).sample()
                     M = inp["elig"].shape[2]
