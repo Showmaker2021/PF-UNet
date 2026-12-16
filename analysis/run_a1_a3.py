@@ -158,6 +158,24 @@ def measure_bs1_latency(
     return gpu_ms, cpu_ms
 
 
+@torch.no_grad()
+def eval_slimmable(slimmable_ckpt, env, loaded_datasets, eval_dev):
+    """Evaluate the slimmable control checkpoint at widths 16/32/64 (greedy)."""
+    if slimmable_ckpt is None or not Path(slimmable_ckpt).exists():
+        return None
+    s_ckpt = torch.load(slimmable_ckpt, map_location="cpu")
+    s_cfg = dict(s_ckpt["cfg"]["model"])
+    s_mod = MatSchedNet(**s_cfg).to(eval_dev)
+    s_mod.load_state_dict(s_ckpt["model"])
+    s_rows = []
+    for lv, d in ((1, 16), (2, 32), (3, 64)):
+        for ds_name, (ds, bl) in loaded_datasets.items():
+            res = evaluate_matsched(s_mod, env, ds, bl, batch_size=100, level=lv, greedy=True,
+                                    K=s_cfg.get("K", 2), device=eval_dev)
+            s_rows.append({"width": d, "dataset": ds_name, "gap": res["gap"]})
+    return pd.DataFrame(s_rows)
+
+
 def run_a1(
     model_gpu: Optional[MatSchedNet],
     model_cpu: MatSchedNet,
@@ -223,18 +241,7 @@ def run_a1(
 
     df_a1 = pd.DataFrame(rows)
 
-    df_slim = None
-    if slimmable_ckpt is not None and slimmable_ckpt.exists():
-        s_ckpt = torch.load(slimmable_ckpt, map_location="cpu")
-        s_cfg = dict(s_ckpt["cfg"]["model"])
-        s_mod = MatSchedNet(**s_cfg).to(eval_dev)
-        s_mod.load_state_dict(s_ckpt["model"])
-        s_rows = []
-        for lv, d in ((1, 16), (2, 32), (3, 64)):
-            for ds_name, (ds, bl) in loaded_datasets.items():
-                res = evaluate_matsched(s_mod, env, ds, bl, batch_size=100, level=lv, greedy=True, K=s_cfg.get("K", 2), device=eval_dev)
-                s_rows.append({"width": d, "dataset": ds_name, "gap": res["gap"]})
-        df_slim = pd.DataFrame(s_rows)
+    df_slim = eval_slimmable(slimmable_ckpt, env, loaded_datasets, eval_dev)
 
     return df_a1, df_slim
 
@@ -350,10 +357,10 @@ def run_a2_a3_rollout(
 
 def _spearman_corr(x: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
     """Compute Spearman rank correlation (without requiring scipy)."""
-    rx = pd.Series(x).rank().to_numpy(dtype=np.float64)
-    ry = pd.Series(y).rank().to_numpy(dtype=np.float64)
-    rx -= rx.mean()
-    ry -= ry.mean()
+    rx = pd.Series(x).rank().to_numpy(dtype=np.float64, copy=True)
+    ry = pd.Series(y).rank().to_numpy(dtype=np.float64, copy=True)
+    rx = rx - rx.mean()
+    ry = ry - ry.mean()
     denom = np.sqrt((rx * rx).sum() * (ry * ry).sum())
     if denom <= 1e-12:
         return 0.0, 1.0
@@ -645,6 +652,8 @@ def main() -> None:
     p.add_argument("--slimmable_ckpt", type=str, default="MatSched/checkpoints/exp_v5/ctrl_slimmable_10x5/best.pt")
     p.add_argument("--timing_n", type=int, default=10, help="Instances per dataset for batch_size=1 GPU/CPU timing")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--reuse", action="store_true",
+                   help="Load saved A1 / A2-A3 results instead of recomputing them")
     args = p.parse_args()
 
     ckpt_path = (REPO_ROOT / args.ckpt).resolve()
@@ -672,15 +681,36 @@ def main() -> None:
     fig_dir.mkdir(parents=True, exist_ok=True)
 
     slim_p = (REPO_ROOT / args.slimmable_ckpt) if args.slimmable_ckpt else None
-    df_a1, df_slim = run_a1(model_gpu, model_cpu, cfg_m, env, loaded_datasets, args.timing_n, slim_p)
-    df_a1.to_csv(res_dir / "a1_width_sweep.csv", index=False)
+    eval_dev = device if has_cuda else torch.device("cpu")
+    a1_csv = res_dir / "a1_width_sweep.csv"
+    slim_csv = res_dir / "a1_slimmable.csv"
+    steps_pq, steps_csv = res_dir / "a23_steps.parquet", res_dir / "a23_steps.csv"
 
-    eval_mod = model_gpu if model_gpu is not None else model_cpu
-    df_steps = run_a2_a3_rollout(eval_mod, K, env, loaded_datasets, device)
-    try:
-        df_steps.to_parquet(res_dir / "a23_steps.parquet", index=False)
-    except Exception:
-        df_steps.to_csv(res_dir / "a23_steps.csv", index=False)
+    if args.reuse and a1_csv.exists():
+        df_a1 = pd.read_csv(a1_csv)
+        if slim_csv.exists():
+            df_slim = pd.read_csv(slim_csv)
+        else:
+            df_slim = eval_slimmable(slim_p, env, loaded_datasets, eval_dev)
+            if df_slim is not None:
+                df_slim.to_csv(slim_csv, index=False)
+        print("[reuse] loaded A1 results")
+    else:
+        df_a1, df_slim = run_a1(model_gpu, model_cpu, cfg_m, env, loaded_datasets, args.timing_n, slim_p)
+        df_a1.to_csv(a1_csv, index=False)
+        if df_slim is not None:
+            df_slim.to_csv(slim_csv, index=False)
+
+    if args.reuse and (steps_pq.exists() or steps_csv.exists()):
+        df_steps = pd.read_parquet(steps_pq) if steps_pq.exists() else pd.read_csv(steps_csv)
+        print("[reuse] loaded A2/A3 step records")
+    else:
+        eval_mod = model_gpu if model_gpu is not None else model_cpu
+        df_steps = run_a2_a3_rollout(eval_mod, K, env, loaded_datasets, device)
+        try:
+            df_steps.to_parquet(steps_pq, index=False)
+        except Exception:
+            df_steps.to_csv(steps_csv, index=False)
 
     df_a2_sum, df_a3 = compute_a2_a3_tables(df_steps, seed=args.seed)
     df_a2_sum.to_csv(res_dir / "a2_summary.csv", index=False)
