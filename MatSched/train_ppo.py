@@ -354,30 +354,31 @@ def train(args: argparse.Namespace) -> None:
                 device=device,
                 use_bf16=cfg["ppo"]["use_bf16"],
             )
-            model.train()
             dag_w = cfg["kd"]["dagger_weight"]
-            dag_n = 0
-            for mb in iter_minibatches(buf_dag, cfg["ppo"]["minibatch_size"], shuffle=True, device=device):
-                opt.zero_grad(set_to_none=True)
-                inp = mb["inp"]
-                elig_flat = inp["elig"].flatten(1)
-                with torch.no_grad():
+            if dag_w > 0:
+                model.train()
+                dag_n = 0
+                for mb in iter_minibatches(buf_dag, cfg["ppo"]["minibatch_size"], shuffle=True, device=device):
+                    opt.zero_grad(set_to_none=True)
+                    inp = mb["inp"]
+                    elig_flat = inp["elig"].flatten(1)
+                    with torch.no_grad():
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+                            teacher, _ = model(inp, level=3)
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
-                        teacher, _ = model(inp, level=3)
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
-                    logp3_cur, _ = model(inp, level=3)
-                    kd_loss = masked_kl_div(teacher, logp3_cur, elig_flat)
-                    for lv, beta in ((1, cfg["kd"]["beta1"]), (2, cfg["kd"]["beta2"])):
-                        if beta > 0:
-                            logp_k, _ = model(inp, level=lv)
-                            kd_loss = kd_loss + dag_w * beta * masked_kl_div(teacher, logp_k, elig_flat)
-                kd_loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg["ppo"]["grad_clip"])
-                opt.step()
-                dagger_kl += float(kd_loss.item())
-                dag_n += 1
-            if dag_n > 0:
-                dagger_kl /= dag_n
+                        logp3_cur, _ = model(inp, level=3)
+                        kd_loss = masked_kl_div(teacher, logp3_cur, elig_flat)
+                        for lv, beta in ((1, cfg["kd"]["beta1"]), (2, cfg["kd"]["beta2"])):
+                            if beta > 0:
+                                logp_k, _ = model(inp, level=lv)
+                                kd_loss = kd_loss + dag_w * beta * masked_kl_div(teacher, logp_k, elig_flat)
+                    kd_loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), cfg["ppo"]["grad_clip"])
+                    opt.step()
+                    dagger_kl += float(kd_loss.item())
+                    dag_n += 1
+                if dag_n > 0:
+                    dagger_kl /= dag_n
 
         sched.step()
         dt = time.perf_counter() - t0

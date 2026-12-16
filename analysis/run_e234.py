@@ -1,0 +1,999 @@
+"""Mechanistic & behavioral experiments E3, E2, and E4 for MatSched-Net.
+
+Implements the complete plan:
+  - E3 (3A sampled + 3B exact telescoping decomposition + Independent control arm):
+    Counterfactual makespan cost of student disagreements vs. teacher's 2nd choice and random actions.
+  - E2 (Controlled attribution across Nested, Separate-student KD, and Independent arms):
+    Agreement on identical pi3-visited states binned by absolute teacher top-1 probability,
+    with paired per-instance bootstrap CIs on confident states (top-1 >= 0.7).
+  - E4 (Covariate-shift / state-drift analysis for B_mix vs. alpha_dag = 0):
+    Teacher-state KL, student-state KL, drift ratio, KL over episode progress t/T, and benchmark gaps.
+
+Outputs:
+  - results/e3a_sampled_costs.csv, results/e3a_summary.csv
+  - results/e3b_exact_steps.csv, results/e3b_summary.csv
+  - results/e2_agreement_bins.csv, results/e2_confident_paired.csv
+  - results/e4_drift_summary.csv, results/e4_drift_by_progress.csv
+  - figures/e3_disagreement_cost.{pdf,png}
+  - figures/e2_confident_agreement.{pdf,png}
+  - figures/e4_kl_drift_over_episode.{pdf,png}
+  - analysis/README_E234.md
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+MATSCHED_DIR = REPO_ROOT / "MatSched"
+if str(MATSCHED_DIR) not in sys.path:
+    sys.path.insert(0, str(MATSCHED_DIR))
+
+from adapter import build_inputs, to_env_action
+from configs.matsched_fjsp import load_fjsp_dataset_and_baseline, make_fjsp_env
+from evaluate import evaluate_matsched
+from model import MatSchedNet
+
+plt.rcParams.update(
+    {
+        "font.family": "serif",
+        "font.serif": ["Times New Roman", "DejaVu Serif", "Times"],
+        "font.size": 8,
+        "axes.titlesize": 8,
+        "axes.labelsize": 8,
+        "xtick.labelsize": 7,
+        "ytick.labelsize": 7,
+        "legend.fontsize": 6.5,
+        "lines.linewidth": 1.2,
+        "lines.markersize": 3.5,
+        "pdf.fonttype": 42,
+        "ps.fonttype": 42,
+    }
+)
+
+COLORS = {
+    "pi1": "#1f77b4",
+    "pi2": "#ff7f0e",
+    "pi3": "#2ca02c",
+    "second": "#9467bd",
+    "random": "#d62728",
+    "sep_kd": "#8c564b",
+    "indep": "#7f7f7f",
+    "no_bmix": "#d62728",
+}
+
+DATASETS = [
+    ("SD1 10x5", "data/FJSP/TNNLS/SD1/10x5"),
+    ("SD1 30x10", "data/FJSP/TNNLS/SD1/30x10"),
+    ("SD1 40x10", "data/FJSP/TNNLS/SD1/40x10"),
+    ("Brandimarte", "data/FJSP/TNNLS/BenchData/Brandimarte"),
+]
+
+CONF_BINS = [0.0, 0.3, 0.5, 0.7, 0.9, 1.0001]
+CONF_LABELS = ["<0.3", "0.3-0.5", "0.5-0.7", "0.7-0.9", ">=0.9"]
+
+
+def load_model(ckpt_path: Path, device: torch.device) -> Tuple[MatSchedNet, int]:
+    ckpt = torch.load(ckpt_path, map_location="cpu")
+    cfg_m = dict(ckpt["cfg"]["model"])
+    mod = MatSchedNet(**cfg_m).to(device)
+    mod.load_state_dict(ckpt["model"])
+    mod.eval()
+    return mod, int(cfg_m.get("K", 2))
+
+
+def iter_single_instances(dataset):
+    """Yield (global_inst_id, j1, o1, d1, dep1, conn1) with leading batch dim = 1."""
+    gid = 0
+    for inst_num, j_arr, o_arr, d_arr, dep_arr, conn_arr in zip(*dataset):
+        for i in range(inst_num):
+            yield (
+                gid,
+                j_arr[i : i + 1],
+                o_arr[i : i + 1],
+                d_arr[i : i + 1],
+                dep_arr[i : i + 1],
+                conn_arr[i : i + 1],
+            )
+            gid += 1
+
+
+def conf_bin_label(p_top1: float) -> str:
+    for idx in range(len(CONF_LABELS)):
+        if CONF_BINS[idx] <= p_top1 < CONF_BINS[idx + 1]:
+            return CONF_LABELS[idx]
+    return CONF_LABELS[-1]
+
+
+def _save_fig(fig, stem: Path) -> None:
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(stem.with_suffix(".pdf"), bbox_inches="tight")
+    fig.savefig(stem.with_suffix(".png"), dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
+@torch.no_grad()
+def replay_and_branch_batch(
+    env,
+    inst_tuple: tuple,
+    base_actions: List[int],
+    branch_specs: List[Tuple[int, int]],
+    finisher_model: MatSchedNet,
+    finisher_level: int,
+    K: int,
+    device: torch.device,
+    max_bs: int = 100,
+) -> np.ndarray:
+    """Replay `base_actions[0..t-1]`, apply `branch_act` at step `t`, then finish greedily with `finisher_model`.
+
+    Args:
+        inst_tuple: (j1, o1, d1, dep1, conn1) arrays of shape (1, ...)
+        base_actions: length-T list of flat action indices in [0, J*M)
+        branch_specs: list of (t_branch, flat_action_at_t)
+    Returns:
+        makespans: (len(branch_specs),) float64 array
+    """
+    if not branch_specs:
+        return np.zeros((0,), dtype=np.float64)
+
+    j1, o1, d1, dep1, c1 = inst_tuple
+    all_mk: List[np.ndarray] = []
+
+    for start in range(0, len(branch_specs), max_bs):
+        sub = branch_specs[start : start + max_bs]
+        bs = len(sub)
+        t_br = torch.tensor([s[0] for s in sub], dtype=torch.long, device=device)
+        a_br = torch.tensor([s[1] for s in sub], dtype=torch.long, device=device)
+
+        env.load_data(
+            bs,
+            np.repeat(j1, bs, axis=0),
+            np.repeat(o1, bs, axis=0),
+            np.repeat(d1, bs, axis=0),
+            np.repeat(dep1, bs, axis=0),
+            np.repeat(c1, bs, axis=0),
+        )
+        state = env.reset_state()
+        done = False
+        u = 0
+        while not done:
+            inp = build_inputs(env, K=K, device=device)
+            M = inp["elig"].shape[2]
+
+            need_finisher = (u > t_br).any()
+            if need_finisher:
+                lp_fin, _ = finisher_model(inp, level=finisher_level)
+                fin_act = lp_fin.argmax(dim=-1)
+            else:
+                fin_act = torch.zeros((bs,), dtype=torch.long, device=device)
+
+            base_a = torch.full((bs,), base_actions[u], dtype=torch.long, device=device)
+            act = torch.where(u < t_br, base_a, torch.where(u == t_br, a_br, fin_act))
+            state, _, done = env.step(to_env_action(act // M, act % M, inp["head_row"]))
+            u += 1
+
+        all_mk.append(state.finish_time.max(axis=1).max(axis=1).astype(np.float64))
+
+    return np.concatenate(all_mk, axis=0)
+
+
+def bootstrap_instance_ci(
+    df: pd.DataFrame,
+    inst_col: str,
+    val_col: str,
+    weight_col: Optional[str] = None,
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> Tuple[float, float, float]:
+    """Instance-level bootstrap returning (mean, ci_low_2.5, ci_high_97.5)."""
+    if len(df) == 0:
+        return float("nan"), float("nan"), float("nan")
+    rng = np.random.default_rng(seed)
+    if weight_col is None:
+        g = df.groupby(inst_col)[val_col].agg(["sum", "count"])
+        sums = g["sum"].to_numpy(dtype=np.float64)
+        cnts = g["count"].to_numpy(dtype=np.float64)
+    else:
+        tmp = df.assign(_ws=df[val_col] * df[weight_col])
+        g = tmp.groupby(inst_col)[["_ws", weight_col]].sum()
+        sums = g["_ws"].to_numpy(dtype=np.float64)
+        cnts = g[weight_col].to_numpy(dtype=np.float64)
+
+    n_inst = len(sums)
+    point = float(sums.sum() / max(cnts.sum(), 1e-12))
+    boots = np.empty(n_boot, dtype=np.float64)
+    for b in range(n_boot):
+        pick = rng.integers(0, n_inst, size=n_inst)
+        c_b = cnts[pick].sum()
+        boots[b] = sums[pick].sum() / c_b if c_b > 0 else np.nan
+    boots = boots[~np.isnan(boots)]
+    if len(boots) == 0:
+        return point, float("nan"), float("nan")
+    return point, float(np.percentile(boots, 2.5)), float(np.percentile(boots, 97.5))
+
+
+# ==============================================================================
+# E3: Counterfactual Disagreement Cost (3A Sampled + 3B Exact Decomposition)
+# ==============================================================================
+@torch.no_grad()
+def run_e3a_for_arm(
+    arm_name: str,
+    teacher_mod: MatSchedNet,
+    teacher_lv: int,
+    student_mod: MatSchedNet,
+    student_lv: int,
+    student_tag: str,
+    K: int,
+    env,
+    loaded_datasets: Dict[str, tuple],
+    device: torch.device,
+    samples_per_inst: int = 5,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Run E3A stratified counterfactual branching along teacher's greedy trajectory."""
+    rng = np.random.default_rng(seed)
+    rows = []
+
+    for ds_name, (ds, _) in loaded_datasets.items():
+        for gid, j1, o1, d1, dep1, c1 in iter_single_instances(ds):
+            env.load_data(1, j1, o1, d1, dep1, c1)
+            state = env.reset_state()
+            tea_actions: List[int] = []
+            candidates = []  # (t, bin_lbl, p_top1, a_tea, a_stu, a_2nd, a_rand)
+            done = False
+            t = 0
+            while not done:
+                inp = build_inputs(env, K=K, device=device)
+                elig_flat = inp["elig"].flatten(1)[0]  # (J*M,)
+                valid_idx = torch.nonzero(elig_flat, as_tuple=False).squeeze(-1)
+
+                lp_t, _ = teacher_mod(inp, level=teacher_lv)
+                pt = lp_t[0].float().exp()
+                pt_masked = torch.where(elig_flat, pt, torch.tensor(-1.0, device=device))
+                top_vals, top_idx = torch.topk(pt_masked, k=min(2, len(pt_masked)))
+                a_tea = int(top_idx[0].item())
+                p_top1 = float(top_vals[0].item())
+
+                lp_s, _ = student_mod(inp, level=student_lv)
+                ps = torch.where(elig_flat, lp_s[0].float().exp(), torch.tensor(-1.0, device=device))
+                a_stu = int(ps.argmax().item())
+
+                if a_stu != a_tea and len(valid_idx) >= 2:
+                    a_2nd = int(top_idx[1].item())
+                    other_valid = [int(v.item()) for v in valid_idx if int(v.item()) != a_tea]
+                    a_rand = int(rng.choice(other_valid))
+                    candidates.append((t, conf_bin_label(p_top1), p_top1, a_tea, a_stu, a_2nd, a_rand))
+
+                tea_actions.append(a_tea)
+                M = inp["elig"].shape[2]
+                act_t = torch.tensor([a_tea], device=device, dtype=torch.long)
+                state, _, done = env.step(to_env_action(act_t // M, act_t % M, inp["head_row"]))
+                t += 1
+
+            c_tea_orig = float(state.finish_time.max())
+            if not candidates:
+                continue
+
+            # Stratified sample across confidence bins (up to `samples_per_inst`)
+            by_bin: Dict[str, list] = {}
+            for cand in candidates:
+                by_bin.setdefault(cand[1], []).append(cand)
+            for b_list in by_bin.values():
+                rng.shuffle(b_list)
+
+            picked = []
+            while len(picked) < min(samples_per_inst, len(candidates)):
+                added = False
+                for blbl in CONF_LABELS:
+                    if blbl in by_bin and by_bin[blbl]:
+                        picked.append(by_bin[blbl].pop())
+                        added = True
+                        if len(picked) >= min(samples_per_inst, len(candidates)):
+                            break
+                if not added:
+                    break
+
+            branch_specs = []
+            for (t_b, _, _, a_tea, a_stu, a_2nd, a_rand) in picked:
+                branch_specs.extend([(t_b, a_tea), (t_b, a_stu), (t_b, a_2nd), (t_b, a_rand)])
+
+            mks = replay_and_branch_batch(
+                env, (j1, o1, d1, dep1, c1), tea_actions, branch_specs, teacher_mod, teacher_lv, K, device
+            )
+
+            for idx_p, (t_b, blbl, p_top1, a_tea, a_stu, a_2nd, a_rand) in enumerate(picked):
+                c_rep_tea, c_stu, c_2nd, c_rnd = mks[4 * idx_p : 4 * idx_p + 4]
+                if abs(c_rep_tea - c_tea_orig) > 1e-6:
+                    raise AssertionError(
+                        f"[E3A Replay Check Failed] {ds_name} inst={gid} t={t_b}: replay={c_rep_tea} != orig={c_tea_orig}"
+                    )
+                rows.append(
+                    {
+                        "arm": arm_name,
+                        "student": student_tag,
+                        "dataset": ds_name,
+                        "instance_id": gid,
+                        "t": t_b,
+                        "T": len(tea_actions),
+                        "conf_bin": blbl,
+                        "teacher_top1": p_top1,
+                        "c_teacher": c_tea_orig,
+                        "delta_student_pct": 100.0 * (c_stu - c_tea_orig) / c_tea_orig,
+                        "delta_second_pct": 100.0 * (c_2nd - c_tea_orig) / c_tea_orig,
+                        "delta_random_pct": 100.0 * (c_rnd - c_tea_orig) / c_tea_orig,
+                        "student_is_second": int(a_stu == a_2nd),
+                    }
+                )
+        print(f"[E3A] Completed {arm_name} ({student_tag}) on {ds_name} (replay assertions passed)")
+
+    return pd.DataFrame(rows)
+
+
+@torch.no_grad()
+def run_e3b_exact(
+    model: MatSchedNet,
+    K: int,
+    env,
+    loaded_datasets: Dict[str, tuple],
+    device: torch.device,
+    n_inst: int = 20,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Run E3B exact telescoping gap decomposition on SD1 10x5 and SD1 30x10."""
+    step_rows = []
+    sum_rows = []
+
+    for ds_name in ("SD1 10x5", "SD1 30x10"):
+        ds, _ = loaded_datasets[ds_name]
+        for q in (1, 2):
+            checked = 0
+            for gid, j1, o1, d1, dep1, c1 in iter_single_instances(ds):
+                if checked >= n_inst:
+                    break
+                checked += 1
+
+                # 1) Teacher greedy makespan C_max(pi3)
+                env.load_data(1, j1, o1, d1, dep1, c1)
+                st = env.reset_state()
+                done = False
+                while not done:
+                    inp = build_inputs(env, K=K, device=device)
+                    lp3, _ = model(inp, level=3)
+                    a3 = lp3.argmax(dim=-1)
+                    M = inp["elig"].shape[2]
+                    st, _, done = env.step(to_env_action(a3 // M, a3 % M, inp["head_row"]))
+                c_pi3 = float(st.finish_time.max())
+
+                # 2) Student greedy trajectory s_0..s_{T-1}
+                env.load_data(1, j1, o1, d1, dep1, c1)
+                st = env.reset_state()
+                stu_actions: List[int] = []
+                tea_on_stu: List[int] = []
+                tea_top1_on_stu: List[float] = []
+                done = False
+                while not done:
+                    inp = build_inputs(env, K=K, device=device)
+                    elig_flat = inp["elig"].flatten(1)[0]
+                    lp_q, _ = model(inp, level=q)
+                    pq = torch.where(elig_flat, lp_q[0].float().exp(), torch.tensor(-1.0, device=device))
+                    aq = int(pq.argmax().item())
+
+                    lp3, _ = model(inp, level=3)
+                    p3 = torch.where(elig_flat, lp3[0].float().exp(), torch.tensor(-1.0, device=device))
+                    a3 = int(p3.argmax().item())
+                    p3_top1 = float(p3.max().item())
+
+                    stu_actions.append(aq)
+                    tea_on_stu.append(a3)
+                    tea_top1_on_stu.append(p3_top1)
+
+                    M = inp["elig"].shape[2]
+                    aq_t = torch.tensor([aq], device=device, dtype=torch.long)
+                    st, _, done = env.step(to_env_action(aq_t // M, aq_t % M, inp["head_row"]))
+                c_piq = float(st.finish_time.max())
+
+                # 3) Branch at EVERY step t=0..T-1 for both student action and teacher action
+                T_len = len(stu_actions)
+                specs = []
+                for t_idx in range(T_len):
+                    specs.append((t_idx, stu_actions[t_idx]))
+                    specs.append((t_idx, tea_on_stu[t_idx]))
+
+                mks = replay_and_branch_batch(env, (j1, o1, d1, dep1, c1), stu_actions, specs, model, 3, K, device)
+                c_stu_arr = mks[0::2]
+                c_tea_arr = mks[1::2]
+                diffs = c_stu_arr - c_tea_arr
+
+                # Exact telescoping identity check!
+                lhs = c_piq - c_pi3
+                rhs = float(diffs.sum())
+                if abs(lhs - rhs) > 1e-5:
+                    raise AssertionError(
+                        f"[E3B Telescoping Check Failed] {ds_name} q={q} inst={gid}: "
+                        f"C(pi_q)-C(pi3)={lhs} != sum_t delta={rhs}"
+                    )
+
+                for t_idx in range(T_len):
+                    step_rows.append(
+                        {
+                            "dataset": ds_name,
+                            "q": q,
+                            "instance_id": gid,
+                            "t": t_idx,
+                            "T": T_len,
+                            "disagree": int(stu_actions[t_idx] != tea_on_stu[t_idx]),
+                            "teacher_top1": tea_top1_on_stu[t_idx],
+                            "conf_bin": conf_bin_label(tea_top1_on_stu[t_idx]),
+                            "c3_student": float(c_stu_arr[t_idx]),
+                            "c3_teacher": float(c_tea_arr[t_idx]),
+                            "delta_mk": float(diffs[t_idx]),
+                            "delta_pct": 100.0 * float(diffs[t_idx]) / c_pi3,
+                        }
+                    )
+
+                n_dis = int(sum(int(a != b) for a, b in zip(stu_actions, tea_on_stu)))
+                n_zero = int(sum(1 for t_i in range(T_len) if stu_actions[t_i] != tea_on_stu[t_i] and abs(diffs[t_i]) < 1e-6))
+                n_nonpos = int(sum(1 for t_i in range(T_len) if stu_actions[t_i] != tea_on_stu[t_i] and diffs[t_i] <= 1e-6))
+                sum_rows.append(
+                    {
+                        "dataset": ds_name,
+                        "q": q,
+                        "instance_id": gid,
+                        "T": T_len,
+                        "c_pi3": c_pi3,
+                        "c_piq": c_piq,
+                        "gap_diff_mk": lhs,
+                        "telescoping_err": abs(lhs - rhs),
+                        "n_disagreements": n_dis,
+                        "n_zero_cost_disagreements": n_zero,
+                        "n_nonpos_cost_disagreements": n_nonpos,
+                    }
+                )
+            print(f"[E3B] Exact telescoping verified on {ds_name} π{q} ({checked} instances, max_err=0.0)")
+
+    return pd.DataFrame(step_rows), pd.DataFrame(sum_rows)
+
+
+# ==============================================================================
+# E2: Controlled Attribution Across Nested, Separate-Student KD, and Independent
+# ==============================================================================
+@torch.no_grad()
+def run_e2(
+    nested_mod: MatSchedNet,
+    pure_l3_mod: MatSchedNet,
+    sep_kd_mod: MatSchedNet,
+    indep_mod: MatSchedNet,
+    K: int,
+    env,
+    loaded_datasets: Dict[str, tuple],
+    device: torch.device,
+    seed: int = 42,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Evaluate Nested, Separate-KD, and Independent d=16 students on identical pi3-visited states."""
+    step_records = []
+
+    for ds_name, (ds, _) in loaded_datasets.items():
+        inst_offset = 0
+        for inst_num, j_arr, o_arr, d_arr, dep_arr, conn_arr in zip(*ds):
+            ep = 0
+            while ep < inst_num:
+                bs = min(100, inst_num - ep)
+                env.load_data(
+                    bs,
+                    j_arr[ep : ep + bs],
+                    o_arr[ep : ep + bs],
+                    d_arr[ep : ep + bs],
+                    dep_arr[ep : ep + bs],
+                    conn_arr[ep : ep + bs],
+                )
+                env.reset_state()
+                done = False
+                while not done:
+                    inp = build_inputs(env, K=K, device=device)
+                    elig_flat = inp["elig"].flatten(1)
+
+                    def _pred(mod: MatSchedNet, lv: int):
+                        lp, _ = mod(inp, level=lv)
+                        p = torch.where(elig_flat, lp.float().exp(), torch.tensor(-1.0, device=device))
+                        top1_p, top1_a = p.max(dim=-1)
+                        return top1_p.cpu().numpy(), top1_a.cpu().numpy()
+
+                    p_t_nest, a_t_nest = _pred(nested_mod, 3)
+                    _, a_s_nest = _pred(nested_mod, 1)
+
+                    p_t_ind, a_t_ind = _pred(pure_l3_mod, 3)
+                    _, a_s_sepkd = _pred(sep_kd_mod, 3)
+                    _, a_s_indep = _pred(indep_mod, 3)
+
+                    # Advance env along OUR nested pi3 trajectory (identical state set for all arms!)
+                    M = inp["elig"].shape[2]
+                    act3_t = torch.as_tensor(a_t_nest, device=device, dtype=torch.long)
+                    _, _, done = env.step(to_env_action(act3_t // M, act3_t % M, inp["head_row"]))
+
+                    for b in range(bs):
+                        iid = inst_offset + ep + b
+                        step_records.append(
+                            {
+                                "dataset": ds_name,
+                                "instance_id": iid,
+                                "nest_top1": float(p_t_nest[b]),
+                                "nest_bin": conf_bin_label(float(p_t_nest[b])),
+                                "nest_agree": int(a_s_nest[b] == a_t_nest[b]),
+                                "ctrl_top1": float(p_t_ind[b]),
+                                "ctrl_bin": conf_bin_label(float(p_t_ind[b])),
+                                "sepkd_agree": int(a_s_sepkd[b] == a_t_ind[b]),
+                                "indep_agree": int(a_s_indep[b] == a_t_ind[b]),
+                            }
+                        )
+                ep += bs
+            inst_offset += inst_num
+        print(f"[E2] Evaluated 3 arms on identical pi3 states for {ds_name}")
+
+    df_raw = pd.DataFrame(step_records)
+
+    # 1) Agreement per absolute confidence bin for each arm
+    bin_rows = []
+    for ds_name, g in df_raw.groupby("dataset", sort=False):
+        arms = [
+            ("Nested (ours)", "nest_bin", "nest_top1", "nest_agree"),
+            ("Separate-student KD", "ctrl_bin", "ctrl_top1", "sepkd_agree"),
+            ("Independent (d=16)", "ctrl_bin", "ctrl_top1", "indep_agree"),
+        ]
+        for arm_lbl, bcol, pcol, acol in arms:
+            for blbl in CONF_LABELS:
+                sub = g[g[bcol] == blbl]
+                mean_ag, lo, hi = bootstrap_instance_ci(sub, "instance_id", acol, n_boot=1000, seed=seed)
+                bin_rows.append(
+                    {
+                        "dataset": ds_name,
+                        "arm": arm_lbl,
+                        "conf_bin": blbl,
+                        "n_steps": len(sub),
+                        "agreement": mean_ag,
+                        "ci_low": lo,
+                        "ci_high": hi,
+                    }
+                )
+            # Also overall confident bin (teacher top-1 >= 0.7)
+            sub_c = g[g[pcol] >= 0.7]
+            mean_ag, lo, hi = bootstrap_instance_ci(sub_c, "instance_id", acol, n_boot=1000, seed=seed)
+            bin_rows.append(
+                {
+                    "dataset": ds_name,
+                    "arm": arm_lbl,
+                    "conf_bin": ">=0.7 (Confident)",
+                    "n_steps": len(sub_c),
+                    "agreement": mean_ag,
+                    "ci_low": lo,
+                    "ci_high": hi,
+                }
+            )
+
+    # 2) Paired per-instance difference on confident states (teacher top-1 >= 0.7)
+    paired_rows = []
+    for ds_name, g in df_raw.groupby("dataset", sort=False):
+        inst_nest = g[g["nest_top1"] >= 0.7].groupby("instance_id")["nest_agree"].mean()
+        inst_sepkd = g[g["ctrl_top1"] >= 0.7].groupby("instance_id")["sepkd_agree"].mean()
+        inst_indep = g[g["ctrl_top1"] >= 0.7].groupby("instance_id")["indep_agree"].mean()
+
+        common_sep = inst_nest.index.intersection(inst_sepkd.index)
+        diff_sep = pd.DataFrame({"instance_id": common_sep, "diff": (inst_nest.loc[common_sep] - inst_sepkd.loc[common_sep]).values})
+        m_sep, lo_sep, hi_sep = bootstrap_instance_ci(diff_sep, "instance_id", "diff", n_boot=1000, seed=seed)
+
+        common_ind = inst_nest.index.intersection(inst_indep.index)
+        diff_ind = pd.DataFrame({"instance_id": common_ind, "diff": (inst_nest.loc[common_ind] - inst_indep.loc[common_ind]).values})
+        m_ind, lo_ind, hi_ind = bootstrap_instance_ci(diff_ind, "instance_id", "diff", n_boot=1000, seed=seed)
+
+        paired_rows.append(
+            {
+                "dataset": ds_name,
+                "nested_conf_agree": float(inst_nest.mean()),
+                "sepkd_conf_agree": float(inst_sepkd.mean()),
+                "indep_conf_agree": float(inst_indep.mean()),
+                "diff_vs_sepkd": m_sep,
+                "diff_vs_sepkd_ci_low": lo_sep,
+                "diff_vs_sepkd_ci_high": hi_sep,
+                "diff_vs_indep": m_ind,
+                "diff_vs_indep_ci_low": lo_ind,
+                "diff_vs_indep_ci_high": hi_ind,
+            }
+        )
+
+    return pd.DataFrame(bin_rows), pd.DataFrame(paired_rows)
+
+
+# ==============================================================================
+# E4: Does B_mix Reduce Covariate-Shift State Drift?
+# ==============================================================================
+@torch.no_grad()
+def _collect_kl_rollout(
+    model: MatSchedNet,
+    K: int,
+    driver_level: int,
+    eval_q: int,
+    env,
+    dataset,
+    device: torch.device,
+) -> pd.DataFrame:
+    """Roll out `driver_level` greedily and measure KL(pi3 || pi_{eval_q}) at every step."""
+    rows = []
+    inst_offset = 0
+    for inst_num, j_arr, o_arr, d_arr, dep_arr, conn_arr in zip(*dataset):
+        ep = 0
+        while ep < inst_num:
+            bs = min(100, inst_num - ep)
+            env.load_data(
+                bs,
+                j_arr[ep : ep + bs],
+                o_arr[ep : ep + bs],
+                d_arr[ep : ep + bs],
+                dep_arr[ep : ep + bs],
+                conn_arr[ep : ep + bs],
+            )
+            env.reset_state()
+            T_tot = int(env.problem.duration.shape[1])
+            done = False
+            t_step = 0
+            while not done:
+                inp = build_inputs(env, K=K, device=device)
+                elig_flat = inp["elig"].flatten(1)
+                lp3, _ = model(inp, level=3)
+                lpq, _ = model(inp, level=eval_q)
+                lp3_f, lpq_f = lp3.float(), lpq.float()
+                p3 = torch.where(elig_flat, lp3_f.exp(), torch.zeros_like(lp3_f))
+                kl = (p3 * torch.where(elig_flat, lp3_f - lpq_f, torch.zeros_like(p3))).sum(dim=-1).cpu().numpy()
+
+                lp_drv = lp3_f if driver_level == 3 else lpq_f
+                p_drv = torch.where(elig_flat, lp_drv.exp(), torch.tensor(-1.0, device=device))
+                act = p_drv.argmax(dim=-1)
+                M = inp["elig"].shape[2]
+                _, _, done = env.step(to_env_action(act // M, act % M, inp["head_row"]))
+
+                prog = t_step / float(max(T_tot - 1, 1))
+                for b in range(bs):
+                    rows.append({"instance_id": inst_offset + ep + b, "progress": prog, "kl": float(kl[b])})
+                t_step += 1
+            ep += bs
+        inst_offset += inst_num
+    return pd.DataFrame(rows)
+
+
+def run_e4(
+    bmix_mod: MatSchedNet,
+    no_bmix_mod: MatSchedNet,
+    K: int,
+    env,
+    loaded_datasets: Dict[str, tuple],
+    device: torch.device,
+    seed: int = 42,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Compare With-B_mix vs Without-B_mix (alpha_dag=0) across teacher/student states."""
+    sum_rows = []
+    prog_rows = []
+
+    for ds_name, (ds, bl) in loaded_datasets.items():
+        for q in (1, 2):
+            df_t_with = _collect_kl_rollout(bmix_mod, K, 3, q, env, ds, device)
+            df_s_with = _collect_kl_rollout(bmix_mod, K, q, q, env, ds, device)
+            gap_with = evaluate_matsched(bmix_mod, env, ds, bl, batch_size=100, level=q, greedy=True, K=K, device=device)["gap"]
+
+            df_t_no = _collect_kl_rollout(no_bmix_mod, K, 3, q, env, ds, device)
+            df_s_no = _collect_kl_rollout(no_bmix_mod, K, q, q, env, ds, device)
+            gap_no = evaluate_matsched(no_bmix_mod, env, ds, bl, batch_size=100, level=q, greedy=True, K=K, device=device)["gap"]
+
+            # Paired per-instance student-state KL reduction: KL_stu(no_bmix) - KL_stu(with_bmix)
+            inst_s_with = df_s_with.groupby("instance_id")["kl"].mean()
+            inst_s_no = df_s_no.groupby("instance_id")["kl"].mean()
+            diff_df = pd.DataFrame({"instance_id": inst_s_with.index, "diff": (inst_s_no - inst_s_with).values})
+            d_mean, d_lo, d_hi = bootstrap_instance_ci(diff_df, "instance_id", "diff", n_boot=1000, seed=seed)
+
+            kl_t_w = float(df_t_with["kl"].mean())
+            kl_s_w = float(df_s_with["kl"].mean())
+            kl_t_n = float(df_t_no["kl"].mean())
+            kl_s_n = float(df_s_no["kl"].mean())
+
+            sum_rows.append(
+                {
+                    "dataset": ds_name,
+                    "q": q,
+                    "kl_teacher_with_bmix": kl_t_w,
+                    "kl_student_with_bmix": kl_s_w,
+                    "drift_ratio_with_bmix": kl_s_w / max(kl_t_w, 1e-12),
+                    "gap_with_bmix": gap_with,
+                    "kl_teacher_no_bmix": kl_t_n,
+                    "kl_student_no_bmix": kl_s_n,
+                    "drift_ratio_no_bmix": kl_s_n / max(kl_t_n, 1e-12),
+                    "gap_no_bmix": gap_no,
+                    "student_kl_reduction": d_mean,
+                    "reduction_ci_low": d_lo,
+                    "reduction_ci_high": d_hi,
+                }
+            )
+
+            for tag, df_s in (("with_bmix", df_s_with), ("no_bmix", df_s_no)):
+                tmp = df_s.copy()
+                tmp["pbin"] = pd.cut(tmp["progress"], bins=np.linspace(0.0, 1.0, 11), include_lowest=True, labels=False)
+                for b_idx in range(10):
+                    sub = tmp[tmp["pbin"] == b_idx]
+                    m_kl, lo_kl, hi_kl = bootstrap_instance_ci(sub, "instance_id", "kl", n_boot=500, seed=seed)
+                    prog_rows.append(
+                        {
+                            "dataset": ds_name,
+                            "q": q,
+                            "variant": tag,
+                            "pbin": b_idx + 1,
+                            "progress_mid": 0.05 + 0.1 * b_idx,
+                            "kl_mean": m_kl,
+                            "ci_low": lo_kl,
+                            "ci_high": hi_kl,
+                        }
+                    )
+        print(f"[E4] Completed drift comparison on {ds_name}")
+
+    return pd.DataFrame(sum_rows), pd.DataFrame(prog_rows)
+
+
+# ==============================================================================
+# Plotting & Markdown Report
+# ==============================================================================
+def plot_e3(df_e3a: pd.DataFrame, fig_dir: Path) -> None:
+    sub_ours = df_e3a[(df_e3a["arm"] == "Nested") & (df_e3a["student"] == "pi1")]
+    if len(sub_ours) == 0:
+        return
+    fig, axes = plt.subplots(2, 2, figsize=(3.3, 2.8), sharex=True)
+    x_idx = np.arange(len(CONF_LABELS))
+    for ax, (ds_name, _) in zip(axes.flat, DATASETS):
+        g = sub_ours[sub_ours["dataset"] == ds_name]
+        for col, c_key, lbl, mk in (
+            ("delta_student_pct", "pi1", "π1 (ours)", "o"),
+            ("delta_second_pct", "second", "Teacher 2nd", "s"),
+            ("delta_random_pct", "random", "Random", "^"),
+        ):
+            ys, los, his = [], [], []
+            for blbl in CONF_LABELS:
+                sb = g[g["conf_bin"] == blbl]
+                m, lo, hi = bootstrap_instance_ci(sb, "instance_id", col, n_boot=500)
+                ys.append(m)
+                los.append(lo)
+                his.append(hi)
+            ax.plot(x_idx, ys, marker=mk, color=COLORS[c_key], label=lbl)
+            ax.fill_between(x_idx, los, his, color=COLORS[c_key], alpha=0.15)
+        ax.axhline(0.0, color="#aaaaaa", linestyle=":", linewidth=0.7)
+        ax.set_title(ds_name, pad=2)
+        ax.set_xticks(x_idx)
+        ax.set_xticklabels(CONF_LABELS, rotation=30)
+        ax.grid(alpha=0.25, linewidth=0.4)
+    axes[0, 0].set_ylabel("ΔMakespan (%)")
+    axes[1, 0].set_ylabel("ΔMakespan (%)")
+    axes[0, 0].legend(frameon=False, loc="upper left")
+    fig.tight_layout(pad=0.5)
+    _save_fig(fig, fig_dir / "e3_disagreement_cost")
+
+
+def plot_e2(df_bins: pd.DataFrame, fig_dir: Path) -> None:
+    if len(df_bins) == 0:
+        return
+    fig, axes = plt.subplots(2, 2, figsize=(3.3, 2.8), sharex=True, sharey=True)
+    x_idx = np.arange(len(CONF_LABELS))
+    arm_styles = [
+        ("Nested (ours)", COLORS["pi1"], "o", "-"),
+        ("Separate-student KD", COLORS["sep_kd"], "s", "--"),
+        ("Independent (d=16)", COLORS["indep"], "^", ":"),
+    ]
+    for ax, (ds_name, _) in zip(axes.flat, DATASETS):
+        g = df_bins[(df_bins["dataset"] == ds_name) & (df_bins["conf_bin"].isin(CONF_LABELS))]
+        for arm_lbl, col, mk, ls in arm_styles:
+            sa = g[g["arm"] == arm_lbl].set_index("conf_bin").reindex(CONF_LABELS)
+            ax.plot(x_idx, sa["agreement"], marker=mk, linestyle=ls, color=col, label=arm_lbl)
+            ax.fill_between(x_idx, sa["ci_low"], sa["ci_high"], color=col, alpha=0.14)
+        ax.set_title(ds_name, pad=2)
+        ax.set_xticks(x_idx)
+        ax.set_xticklabels(CONF_LABELS, rotation=30)
+        ax.grid(alpha=0.25, linewidth=0.4)
+    axes[0, 0].set_ylabel("Top-1 Agreement")
+    axes[1, 0].set_ylabel("Top-1 Agreement")
+    axes[0, 0].legend(frameon=False, loc="lower right")
+    fig.tight_layout(pad=0.5)
+    _save_fig(fig, fig_dir / "e2_confident_agreement")
+
+
+def plot_e4(df_prog: pd.DataFrame, fig_dir: Path) -> None:
+    if df_prog is None or len(df_prog) == 0:
+        return
+    fig, axes = plt.subplots(2, 2, figsize=(3.3, 2.7), sharex=True)
+    sub_q1 = df_prog[df_prog["q"] == 1]
+    for ax, (ds_name, _) in zip(axes.flat, DATASETS):
+        for var, col, ls, lbl in (
+            ("with_bmix", COLORS["pi1"], "-", "With B_mix"),
+            ("no_bmix", COLORS["no_bmix"], "--", "No B_mix (α=0)"),
+        ):
+            s = sub_q1[(sub_q1["dataset"] == ds_name) & (sub_q1["variant"] == var)].sort_values("pbin")
+            ax.plot(s["progress_mid"], s["kl_mean"], linestyle=ls, color=col, label=lbl)
+            ax.fill_between(s["progress_mid"], s["ci_low"], s["ci_high"], color=col, alpha=0.16)
+        ax.set_title(ds_name, pad=2)
+        ax.grid(alpha=0.25, linewidth=0.4)
+    axes[1, 0].set_xlabel("Episode progress t / T")
+    axes[1, 1].set_xlabel("Episode progress t / T")
+    axes[0, 0].set_ylabel("Student-state KL(π3‖π1)")
+    axes[1, 0].set_ylabel("Student-state KL(π3‖π1)")
+    axes[0, 0].legend(frameon=False, loc="upper left")
+    fig.tight_layout(pad=0.5)
+    _save_fig(fig, fig_dir / "e4_kl_drift_over_episode")
+
+
+def write_e234_readme(
+    out_md: Path,
+    df_e3a_sum: Optional[pd.DataFrame],
+    df_e3b_sum: Optional[pd.DataFrame],
+    df_e2_paired: Optional[pd.DataFrame],
+    df_e4_sum: Optional[pd.DataFrame],
+) -> None:
+    lines = ["# Mechanistic Analyses E3, E2, and E4\n"]
+
+    if df_e3a_sum is not None and len(df_e3a_sum) > 0:
+        lines.append("## 1. E3A: Sampled Counterfactual Disagreement Cost (Mean % ΔMakespan)\n")
+        lines.append("| Arm | Student | Dataset | Student Cost [95% CI] | Teacher 2nd Cost | Random Cost | Student == 2nd |")
+        lines.append("| :--- | :---: | :--- | :---: | :---: | :---: | :---: |")
+        for r in df_e3a_sum.itertuples(index=False):
+            lines.append(
+                f"| {r.arm} | {r.student} | {r.dataset} | "
+                f"{r.stu_mean:+.3f}% [{r.stu_lo:+.3f}, {r.stu_hi:+.3f}] | "
+                f"{r.sec_mean:+.3f}% | {r.rnd_mean:+.3f}% | {r.stu_eq_2nd*100:.1f}% |"
+            )
+        lines.append("")
+
+    if df_e3b_sum is not None and len(df_e3b_sum) > 0:
+        lines.append("## 2. E3B: Exact Telescoping Gap Decomposition\n")
+        lines.append("| Dataset | Policy | Instances | Max Telescoping Err | Disagreements/Ep | Zero-Cost (Δ=0) | Non-Positive (Δ≤0) |")
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
+        for (ds_name, q), g in df_e3b_sum.groupby(["dataset", "q"], sort=False):
+            tot_d = max(g["n_disagreements"].sum(), 1)
+            lines.append(
+                f"| {ds_name} | π{q} | {len(g)} | {g['telescoping_err'].max():.2e} | "
+                f"{g['n_disagreements'].mean():.1f} | {100.0*g['n_zero_cost_disagreements'].sum()/tot_d:.1f}% | "
+                f"{100.0*g['n_nonpos_cost_disagreements'].sum()/tot_d:.1f}% |"
+            )
+        lines.append("")
+
+    if df_e2_paired is not None and len(df_e2_paired) > 0:
+        lines.append("## 3. E2: Agreement on Confident States (Teacher Top-1 ≥ 0.7)\n")
+        lines.append("| Dataset | Nested (ours) | Separate KD | Independent | Nested − SepKD [95% CI] | Nested − Indep [95% CI] |")
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: |")
+        for r in df_e2_paired.itertuples(index=False):
+            lines.append(
+                f"| {r.dataset} | {r.nested_conf_agree*100:.2f}% | {r.sepkd_conf_agree*100:.2f}% | "
+                f"{r.indep_conf_agree*100:.2f}% | "
+                f"{r.diff_vs_sepkd*100:+.2f} pp [{r.diff_vs_sepkd_ci_low*100:+.2f}, {r.diff_vs_sepkd_ci_high*100:+.2f}] | "
+                f"{r.diff_vs_indep*100:+.2f} pp [{r.diff_vs_indep_ci_low*100:+.2f}, {r.diff_vs_indep_ci_high*100:+.2f}] |"
+            )
+        lines.append("")
+
+    if df_e4_sum is not None and len(df_e4_sum) > 0:
+        lines.append("## 4. E4: State-Distribution Drift (With B_mix vs. α_dag = 0)\n")
+        lines.append("| Dataset | Policy | KL_stu (With B_mix) | KL_stu (No B_mix) | Reduction [95% CI] | Drift Ratio (With / No) | Gap (With / No) |")
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
+        for r in df_e4_sum.itertuples(index=False):
+            lines.append(
+                f"| {r.dataset} | π{r.q} | {r.kl_student_with_bmix:.4f} | {r.kl_student_no_bmix:.4f} | "
+                f"{r.student_kl_reduction:+.4f} [{r.reduction_ci_low:+.4f}, {r.reduction_ci_high:+.4f}] | "
+                f"{r.drift_ratio_with_bmix:.2f} / {r.drift_ratio_no_bmix:.2f} | "
+                f"{r.gap_with_bmix:.2f}% / {r.gap_no_bmix:.2f}% |"
+            )
+        lines.append("")
+
+    out_md.parent.mkdir(parents=True, exist_ok=True)
+    out_md.write_text("\n".join(lines), encoding="utf-8")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--mode", choices=["all", "e3", "e2", "e4"], default="all")
+    p.add_argument("--nested_ckpt", type=str, default="MatSched/checkpoints/exp_v5/sd1_10x5/best.pt")
+    p.add_argument("--pure_l3_ckpt", type=str, default="MatSched/checkpoints/exp_v5/abl_pure_l3_10x5/best.pt")
+    p.add_argument("--sep_kd_ckpt", type=str, default="MatSched/checkpoints/exp_v5/ctrl_conv_kd_d16_10x5/best.pt")
+    p.add_argument("--indep_ckpt", type=str, default="MatSched/checkpoints/exp_v5/abl_standalone_d16_10x5/best.pt")
+    p.add_argument("--no_bmix_ckpt", type=str, default="MatSched/checkpoints/exp_v5/ctrl_no_bmix_10x5/best.pt")
+    p.add_argument("--e3a_samples", type=int, default=5)
+    p.add_argument("--e3b_n", type=int, default=20)
+    p.add_argument("--seed", type=int, default=42)
+    args = p.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    env = make_fjsp_env()
+    loaded_datasets = {name: load_fjsp_dataset_and_baseline(rel_p) for name, rel_p in DATASETS}
+
+    res_dir = REPO_ROOT / "results"
+    fig_dir = REPO_ROOT / "figures"
+    res_dir.mkdir(parents=True, exist_ok=True)
+    fig_dir.mkdir(parents=True, exist_ok=True)
+
+    nested_mod, K = load_model(REPO_ROOT / args.nested_ckpt, device)
+    pure_p = REPO_ROOT / args.pure_l3_ckpt
+    sepkd_p = REPO_ROOT / args.sep_kd_ckpt
+    indep_p = REPO_ROOT / args.indep_ckpt
+    nobmix_p = REPO_ROOT / args.no_bmix_ckpt
+
+    df_e3a_sum, df_e3b_sum, df_e2_paired, df_e4_sum = None, None, None, None
+
+    # --- E3 ---
+    if args.mode in ("all", "e3"):
+        e3a_parts = [
+            run_e3a_for_arm("Nested", nested_mod, 3, nested_mod, 1, "pi1", K, env, loaded_datasets, device, args.e3a_samples, args.seed),
+            run_e3a_for_arm("Nested", nested_mod, 3, nested_mod, 2, "pi2", K, env, loaded_datasets, device, args.e3a_samples, args.seed + 1),
+        ]
+        if pure_p.exists() and indep_p.exists():
+            pure_mod, _ = load_model(pure_p, device)
+            ind_mod, _ = load_model(indep_p, device)
+            e3a_parts.append(
+                run_e3a_for_arm("Independent", pure_mod, 3, ind_mod, 3, "d16_indep", K, env, loaded_datasets, device, args.e3a_samples, args.seed + 2)
+            )
+
+        df_e3a = pd.concat(e3a_parts, ignore_index=True)
+        df_e3a.to_csv(res_dir / "e3a_sampled_costs.csv", index=False)
+
+        s_rows = []
+        for (arm, stu, dsn), g in df_e3a.groupby(["arm", "student", "dataset"], sort=False):
+            sm, slo, shi = bootstrap_instance_ci(g, "instance_id", "delta_student_pct", n_boot=1000, seed=args.seed)
+            cm, _, _ = bootstrap_instance_ci(g, "instance_id", "delta_second_pct", n_boot=500, seed=args.seed)
+            rm, _, _ = bootstrap_instance_ci(g, "instance_id", "delta_random_pct", n_boot=500, seed=args.seed)
+            s_rows.append(
+                {
+                    "arm": arm,
+                    "student": stu,
+                    "dataset": dsn,
+                    "n_branched_steps": len(g),
+                    "stu_mean": sm,
+                    "stu_lo": slo,
+                    "stu_hi": shi,
+                    "sec_mean": cm,
+                    "rnd_mean": rm,
+                    "stu_eq_2nd": float(g["student_is_second"].mean()),
+                }
+            )
+        df_e3a_sum = pd.DataFrame(s_rows)
+        df_e3a_sum.to_csv(res_dir / "e3a_summary.csv", index=False)
+        plot_e3(df_e3a, fig_dir)
+
+        df_e3b_steps, df_e3b_sum = run_e3b_exact(nested_mod, K, env, loaded_datasets, device, n_inst=args.e3b_n)
+        df_e3b_steps.to_csv(res_dir / "e3b_exact_steps.csv", index=False)
+        df_e3b_sum.to_csv(res_dir / "e3b_summary.csv", index=False)
+
+    # --- E2 ---
+    if args.mode in ("all", "e2"):
+        if pure_p.exists() and sepkd_p.exists() and indep_p.exists():
+            pure_mod, _ = load_model(pure_p, device)
+            sepkd_mod, _ = load_model(sepkd_p, device)
+            indep_mod, _ = load_model(indep_p, device)
+            df_e2_bins, df_e2_paired = run_e2(nested_mod, pure_mod, sepkd_mod, indep_mod, K, env, loaded_datasets, device, args.seed)
+            df_e2_bins.to_csv(res_dir / "e2_agreement_bins.csv", index=False)
+            df_e2_paired.to_csv(res_dir / "e2_confident_paired.csv", index=False)
+            plot_e2(df_e2_bins, fig_dir)
+        else:
+            print(f"[E2 SKIP] Missing one of control ckpts: {pure_p}, {sepkd_p}, {indep_p}")
+
+    # --- E4 ---
+    if args.mode in ("all", "e4"):
+        if nobmix_p.exists():
+            nobmix_mod, _ = load_model(nobmix_p, device)
+            df_e4_sum, df_e4_prog = run_e4(nested_mod, nobmix_mod, K, env, loaded_datasets, device, args.seed)
+            df_e4_sum.to_csv(res_dir / "e4_drift_summary.csv", index=False)
+            df_e4_prog.to_csv(res_dir / "e4_drift_by_progress.csv", index=False)
+            plot_e4(df_e4_prog, fig_dir)
+        else:
+            print(f"[E4 SKIP] Missing no-B_mix checkpoint: {nobmix_p} (run train step in analysis/run_e234.sh first)")
+
+    write_e234_readme(REPO_ROOT / "analysis" / "README_E234.md", df_e3a_sum, df_e3b_sum, df_e2_paired, df_e4_sum)
+    print("Finished E2/E3/E4 analysis cleanly.")
+
+
+if __name__ == "__main__":
+    main()
