@@ -79,6 +79,9 @@ DATASETS = [
     ("Brandimarte", "data/FJSP/TNNLS/BenchData/Brandimarte"),
 ]
 
+# Student tag of the independently trained d=16 policy evaluated against the nested pi3 teacher
+INDEP_TAG = "indep16"
+
 CONF_BINS = [0.0, 0.3, 0.5, 0.7, 0.9, 1.0001]
 CONF_LABELS = ["<0.3", "0.3-0.5", "0.5-0.7", "0.7-0.9", ">=0.9"]
 
@@ -742,11 +745,47 @@ def run_e4(
     return pd.DataFrame(sum_rows), pd.DataFrame(prog_rows)
 
 
+def summarize_e3a(df_e3a: pd.DataFrame, seed: int) -> pd.DataFrame:
+    s_rows = []
+    for (arm, stu, dsn), g in df_e3a.groupby(["arm", "student", "dataset"], sort=False):
+        sm, slo, shi = bootstrap_instance_ci(g, "instance_id", "delta_student_pct", n_boot=1000, seed=seed)
+        cm, _, _ = bootstrap_instance_ci(g, "instance_id", "delta_second_pct", n_boot=500, seed=seed)
+        rm, _, _ = bootstrap_instance_ci(g, "instance_id", "delta_random_pct", n_boot=500, seed=seed)
+        s_rows.append(
+            {
+                "arm": arm,
+                "student": stu,
+                "dataset": dsn,
+                "n_branched_steps": len(g),
+                "stu_mean": sm,
+                "stu_lo": slo,
+                "stu_hi": shi,
+                "sec_mean": cm,
+                "rnd_mean": rm,
+                "stu_eq_2nd": float(g["student_is_second"].mean()),
+            }
+        )
+    return pd.DataFrame(s_rows)
+
+
+def run_e3a_indep_vs_nested(nested_mod, K, indep_p, env, loaded_datasets, device, samples, seed) -> Optional[pd.DataFrame]:
+    """E3A with the nested pi3 as teacher and the independently trained d=16 policy as student."""
+    if not indep_p.exists():
+        print(f"[E3A SKIP] Missing independent d=16 checkpoint: {indep_p}")
+        return None
+    ind_mod, K_ind = load_model(indep_p, device)
+    if K_ind != K:
+        raise ValueError(f"Independent model K={K_ind} != nested K={K}; inputs would not match")
+    # Same seed as the nested pi1 arm so the random/2nd-choice baselines use the same RNG stream
+    return run_e3a_for_arm("Nested", nested_mod, 3, ind_mod, 3, INDEP_TAG, K, env, loaded_datasets, device, samples, seed)
+
+
 # ==============================================================================
 # Plotting & Markdown Report
 # ==============================================================================
 def plot_e3(df_e3a: pd.DataFrame, fig_dir: Path) -> None:
     sub_ours = df_e3a[(df_e3a["arm"] == "Nested") & (df_e3a["student"] == "pi1")]
+    sub_indep = df_e3a[(df_e3a["arm"] == "Nested") & (df_e3a["student"] == INDEP_TAG)]
     if len(sub_ours) == 0:
         return
     fig, axes = plt.subplots(2, 2, figsize=(3.3, 2.8), sharex=True)
@@ -767,11 +806,25 @@ def plot_e3(df_e3a: pd.DataFrame, fig_dir: Path) -> None:
                 his.append(hi)
             ax.plot(x_idx, ys, marker=mk, color=COLORS[c_key], label=lbl)
             ax.fill_between(x_idx, los, his, color=COLORS[c_key], alpha=0.15)
+        # Independently trained d=16 policy as student of the SAME nested pi3 teacher (dashed)
+        if len(sub_indep) > 0:
+            gi = sub_indep[sub_indep["dataset"] == ds_name]
+            ys, los, his = [], [], []
+            for blbl in CONF_LABELS:
+                sb = gi[gi["conf_bin"] == blbl]
+                m, lo, hi = bootstrap_instance_ci(sb, "instance_id", "delta_student_pct", n_boot=500)
+                ys.append(m)
+                los.append(lo)
+                his.append(hi)
+            ax.plot(x_idx, ys, marker="D", linestyle="--", color=COLORS["indep"], label="Indep. d=16")
+            ax.fill_between(x_idx, los, his, color=COLORS["indep"], alpha=0.12)
         ax.axhline(0.0, color="#aaaaaa", linestyle=":", linewidth=0.7)
         ax.set_title(ds_name, pad=2)
         ax.set_xticks(x_idx)
         ax.set_xticklabels(CONF_LABELS, rotation=30)
         ax.grid(alpha=0.25, linewidth=0.4)
+    axes[1, 0].set_xlabel("π3 top-1 probability")
+    axes[1, 1].set_xlabel("π3 top-1 probability")
     axes[0, 0].set_ylabel("ΔMakespan (%)")
     axes[1, 0].set_ylabel("ΔMakespan (%)")
     axes[0, 0].legend(frameon=False, loc="upper left")
@@ -896,7 +949,9 @@ def write_e234_readme(
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", choices=["all", "e3", "e2", "e4"], default="all")
+    p.add_argument("--mode", choices=["all", "e3", "e2", "e4", "e3a_indep"], default="all",
+                   help="e3a_indep: only run E3A with the independent d=16 student against the nested pi3 "
+                        "and merge it into the existing results/e3a_sampled_costs.csv")
     p.add_argument("--nested_ckpt", type=str, default="MatSched/checkpoints/exp_v5/sd1_10x5/best.pt")
     p.add_argument("--pure_l3_ckpt", type=str, default="MatSched/checkpoints/exp_v5/abl_pure_l3_10x5/best.pt")
     p.add_argument("--sep_kd_ckpt", type=str, default="MatSched/checkpoints/exp_v5/ctrl_conv_kd_d16_10x5/best.pt")
@@ -930,6 +985,9 @@ def main() -> None:
             run_e3a_for_arm("Nested", nested_mod, 3, nested_mod, 1, "pi1", K, env, loaded_datasets, device, args.e3a_samples, args.seed),
             run_e3a_for_arm("Nested", nested_mod, 3, nested_mod, 2, "pi2", K, env, loaded_datasets, device, args.e3a_samples, args.seed + 1),
         ]
+        df_ind = run_e3a_indep_vs_nested(nested_mod, K, indep_p, env, loaded_datasets, device, args.e3a_samples, args.seed)
+        if df_ind is not None:
+            e3a_parts.append(df_ind)
         if pure_p.exists() and indep_p.exists():
             pure_mod, _ = load_model(pure_p, device)
             ind_mod, _ = load_model(indep_p, device)
@@ -940,32 +998,38 @@ def main() -> None:
         df_e3a = pd.concat(e3a_parts, ignore_index=True)
         df_e3a.to_csv(res_dir / "e3a_sampled_costs.csv", index=False)
 
-        s_rows = []
-        for (arm, stu, dsn), g in df_e3a.groupby(["arm", "student", "dataset"], sort=False):
-            sm, slo, shi = bootstrap_instance_ci(g, "instance_id", "delta_student_pct", n_boot=1000, seed=args.seed)
-            cm, _, _ = bootstrap_instance_ci(g, "instance_id", "delta_second_pct", n_boot=500, seed=args.seed)
-            rm, _, _ = bootstrap_instance_ci(g, "instance_id", "delta_random_pct", n_boot=500, seed=args.seed)
-            s_rows.append(
-                {
-                    "arm": arm,
-                    "student": stu,
-                    "dataset": dsn,
-                    "n_branched_steps": len(g),
-                    "stu_mean": sm,
-                    "stu_lo": slo,
-                    "stu_hi": shi,
-                    "sec_mean": cm,
-                    "rnd_mean": rm,
-                    "stu_eq_2nd": float(g["student_is_second"].mean()),
-                }
-            )
-        df_e3a_sum = pd.DataFrame(s_rows)
+        df_e3a_sum = summarize_e3a(df_e3a, args.seed)
         df_e3a_sum.to_csv(res_dir / "e3a_summary.csv", index=False)
         plot_e3(df_e3a, fig_dir)
 
         df_e3b_steps, df_e3b_sum = run_e3b_exact(nested_mod, K, env, loaded_datasets, device, n_inst=args.e3b_n)
         df_e3b_steps.to_csv(res_dir / "e3b_exact_steps.csv", index=False)
         df_e3b_sum.to_csv(res_dir / "e3b_summary.csv", index=False)
+
+    # --- E3A: independent d=16 student only (merge into existing results) ---
+    if args.mode == "e3a_indep":
+        csv_p = res_dir / "e3a_sampled_costs.csv"
+        if not csv_p.exists():
+            raise FileNotFoundError(f"{csv_p} not found: run --mode e3 first")
+        df_old = pd.read_csv(csv_p)
+        df_ind = run_e3a_indep_vs_nested(nested_mod, K, indep_p, env, loaded_datasets, device, args.e3a_samples, args.seed)
+        if df_ind is not None:
+            df_old = df_old[~((df_old["arm"] == "Nested") & (df_old["student"] == INDEP_TAG))]
+            df_e3a = pd.concat([df_old, df_ind], ignore_index=True)
+            df_e3a.to_csv(csv_p, index=False)
+            df_e3a_sum = summarize_e3a(df_e3a, args.seed)
+            df_e3a_sum.to_csv(res_dir / "e3a_summary.csv", index=False)
+            plot_e3(df_e3a, fig_dir)
+        # Keep the other README sections from existing CSVs
+        for name, var in (("e3b_summary.csv", "b"), ("e2_confident_paired.csv", "e2"), ("e4_drift_summary.csv", "e4")):
+            f = res_dir / name
+            if f.exists():
+                if var == "b":
+                    df_e3b_sum = pd.read_csv(f)
+                elif var == "e2":
+                    df_e2_paired = pd.read_csv(f)
+                else:
+                    df_e4_sum = pd.read_csv(f)
 
     # --- E2 ---
     if args.mode in ("all", "e2"):

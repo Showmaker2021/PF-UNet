@@ -5,8 +5,14 @@ set -euo pipefail
 # Usage:
 #   bash analysis/run_e234.sh            # Train E4 no-B_mix control (if missing), then run E3 + E2 + E4
 #   bash analysis/run_e234.sh eval_only  # Run E3 + E2 immediately without training E4
+#   bash analysis/run_e234.sh e3a_indep  # Only add the independent d=16 student to E3A (vs nested pi3) and replot
 
 MODE="${1:-full}"
+
+if [ "$MODE" = "e3a_indep" ]; then
+  python -u analysis/run_e234.py --mode e3a_indep
+  exit 0
+fi
 NO_BMIX_DIR="MatSched/checkpoints/exp_v5/ctrl_no_bmix_10x5"
 
 if [ "$MODE" != "eval_only" ] && [ ! -f "${NO_BMIX_DIR}/best.pt" ]; then

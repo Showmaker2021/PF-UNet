@@ -5,10 +5,12 @@ Generates:
   - results/a23_steps.parquet (or .csv fallback)
   - results/a2_summary.csv
   - results/a3_by_entropy.csv
+  - results/a3_by_top1.csv  (same pi3 top-1 bins as E3A, for a shared x-axis)
   - figures/a1_gap_vs_width.{pdf,png}
   - figures/a2_agreement_vs_progress.{pdf,png}
   - figures/a2_agreement_vs_nfeasible.{pdf,png}
   - figures/a3_disagreement_vs_entropy.{pdf,png}
+  - figures/a3_disagreement_vs_top1.{pdf,png}
   - analysis/README_A1_A3.md
 """
 
@@ -55,7 +57,18 @@ plt.rcParams.update(
     }
 )
 
-COLORS = {"pi1": "#1f77b4", "pi2": "#ff7f0e", "pi3": "#2ca02c", "slim": "#7f7f7f"}
+COLORS = {"pi1": "#1f77b4", "pi2": "#ff7f0e", "pi3": "#2ca02c", "slim": "#7f7f7f", "indep": "#7f7f7f"}
+
+# pi3 top-1 probability bins: identical to analysis/run_e234.py so A3 and E3A share one x-axis
+CONF_BINS = [0.0, 0.3, 0.5, 0.7, 0.9, 1.0001]
+CONF_LABELS = ["<0.3", "0.3-0.5", "0.5-0.7", "0.7-0.9", ">=0.9"]
+
+# Students compared against pi3 in A3: (column suffix, color key, label, linestyle, marker)
+A3_STUDENTS = [
+    ("1", "pi1", "π1 (d=16)", "-", "o"),
+    ("2", "pi2", "π2 (d=32)", "-", "o"),
+    ("indep", "indep", "Indep. d=16", "--", "D"),
+]
 DATASETS = [
     ("SD1 10x5", "data/FJSP/TNNLS/SD1/10x5"),
     ("SD1 30x10", "data/FJSP/TNNLS/SD1/30x10"),
@@ -253,8 +266,13 @@ def run_a2_a3_rollout(
     env,
     loaded_datasets: Dict[str, tuple],
     device: torch.device,
+    indep_mod: Optional[MatSchedNet] = None,
 ) -> pd.DataFrame:
-    """Single teacher-forced greedy rollout of pi3 recording step-wise pi1, pi2, pi3 stats."""
+    """Single teacher-forced greedy rollout of pi3 recording step-wise pi1, pi2, pi3 stats.
+
+    If `indep_mod` (an independently trained d=16 policy) is given, its greedy action on the same
+    pi3-visited states is recorded too, as `action_indep` / `agree_indep`.
+    """
     model.eval()
     rows = []
 
@@ -311,6 +329,12 @@ def run_a2_a3_rollout(
 
                     # KL(pi3 || pi_q)
                     p3 = torch.where(elig_flat, logp_by_lv[3].exp(), torch.zeros_like(logp_by_lv[3]))
+                    top1_3 = p3.amax(dim=-1).cpu().numpy()
+
+                    if indep_mod is not None:
+                        lp_i, _ = indep_mod(inp, level=3)
+                        p_i = torch.where(elig_flat, lp_i.float().exp(), torch.full_like(p3, -1.0))
+                        act_indep = p_i.argmax(dim=-1).cpu().numpy()
                     kl1 = (p3 * torch.where(elig_flat, logp_by_lv[3] - logp_by_lv[1], torch.zeros_like(p3))).sum(dim=-1).cpu().numpy()
                     kl2 = (p3 * torch.where(elig_flat, logp_by_lv[3] - logp_by_lv[2], torch.zeros_like(p3))).sum(dim=-1).cpu().numpy()
 
@@ -321,32 +345,35 @@ def run_a2_a3_rollout(
 
                     prog = t_step / float(max(T_total - 1, 1))
                     for b in range(bs):
-                        rows.append(
-                            {
-                                "dataset": ds_name,
-                                "instance_id": inst_offset + ep + b,
-                                "t": t_step,
-                                "T": T_total,
-                                "progress": prog,
-                                "n_feasible": int(n_feas[b]),
-                                "action_1": int(act_by_lv[1][b]),
-                                "action_2": int(act_by_lv[2][b]),
-                                "action_3": int(act_by_lv[3][b]),
-                                "tied_1": int(tied_by_lv[1][b]),
-                                "tied_2": int(tied_by_lv[2][b]),
-                                "tied_3": int(tied_by_lv[3][b]),
-                                "agree_1": int(act_by_lv[1][b] == act_by_lv[3][b]),
-                                "agree_2": int(act_by_lv[2][b] == act_by_lv[3][b]),
-                                "kl_1": float(kl1[b]),
-                                "kl_2": float(kl2[b]),
-                                "H_1": float(H_by_lv[1][b]),
-                                "norm_H_1": float(normH_by_lv[1][b]),
-                                "H_2": float(H_by_lv[2][b]),
-                                "norm_H_2": float(normH_by_lv[2][b]),
-                                "H_3": float(H_by_lv[3][b]),
-                                "norm_H_3": float(normH_by_lv[3][b]),
-                            }
-                        )
+                        rec = {
+                            "dataset": ds_name,
+                            "instance_id": inst_offset + ep + b,
+                            "t": t_step,
+                            "T": T_total,
+                            "progress": prog,
+                            "n_feasible": int(n_feas[b]),
+                            "action_1": int(act_by_lv[1][b]),
+                            "action_2": int(act_by_lv[2][b]),
+                            "action_3": int(act_by_lv[3][b]),
+                            "tied_1": int(tied_by_lv[1][b]),
+                            "tied_2": int(tied_by_lv[2][b]),
+                            "tied_3": int(tied_by_lv[3][b]),
+                            "agree_1": int(act_by_lv[1][b] == act_by_lv[3][b]),
+                            "agree_2": int(act_by_lv[2][b] == act_by_lv[3][b]),
+                            "kl_1": float(kl1[b]),
+                            "kl_2": float(kl2[b]),
+                            "H_1": float(H_by_lv[1][b]),
+                            "norm_H_1": float(normH_by_lv[1][b]),
+                            "H_2": float(H_by_lv[2][b]),
+                            "norm_H_2": float(normH_by_lv[2][b]),
+                            "H_3": float(H_by_lv[3][b]),
+                            "norm_H_3": float(normH_by_lv[3][b]),
+                            "top1_3": float(top1_3[b]),
+                        }
+                        if indep_mod is not None:
+                            rec["action_indep"] = int(act_indep[b])
+                            rec["agree_indep"] = int(act_indep[b] == act_by_lv[3][b])
+                        rows.append(rec)
                     t_step += 1
                 ep += bs
             inst_offset += inst_num
@@ -375,11 +402,65 @@ def _spearman_corr(x: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
     return r, float(p_val)
 
 
+def _students_in(df_steps: pd.DataFrame) -> List[str]:
+    """Column suffixes of the students recorded in `df_steps` (1, 2 and, if present, indep)."""
+    return [suf for suf, *_ in A3_STUDENTS if f"agree_{suf}" in df_steps.columns]
+
+
+def _bin_bootstrap(g: pd.DataFrame, bin_col: str, n_bins: int, dis_col: str, rng, n_boot: int = 500):
+    """Instance-level bootstrap of the mean of `dis_col` in each of `n_bins` bins of `bin_col`."""
+    inst_ids = g["instance_id"].unique()
+    id_map = {iid: idx for idx, iid in enumerate(inst_ids)}
+    agg = g.groupby(["instance_id", bin_col], observed=False)[dis_col].agg(["sum", "count"]).reset_index()
+    mat_sum = np.zeros((len(inst_ids), n_bins), dtype=np.float64)
+    mat_cnt = np.zeros((len(inst_ids), n_bins), dtype=np.float64)
+    for r in agg.itertuples(index=False):
+        b = getattr(r, bin_col)
+        if pd.isna(b):
+            continue
+        mat_sum[id_map[r.instance_id], int(b)] = r.sum
+        mat_cnt[id_map[r.instance_id], int(b)] = r.count
+    boot = np.zeros((n_boot, n_bins), dtype=np.float64)
+    for k in range(n_boot):
+        pick = rng.integers(0, len(inst_ids), size=len(inst_ids))
+        boot[k] = mat_sum[pick].sum(axis=0) / mat_cnt[pick].sum(axis=0).clip(min=1.0)
+    n_steps = mat_cnt.sum(axis=0)
+    point = np.where(n_steps > 0, mat_sum.sum(axis=0) / n_steps.clip(min=1.0), np.nan)
+    lo = np.where(n_steps > 0, np.percentile(boot, 2.5, axis=0), np.nan)
+    hi = np.where(n_steps > 0, np.percentile(boot, 97.5, axis=0), np.nan)
+    return point, lo, hi, n_steps
+
+
+def compute_a3_by_top1(df_steps: pd.DataFrame, seed: int = 42) -> pd.DataFrame:
+    """A3 disagreement binned by pi3 top-1 probability, using the same bins as E3A."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for ds_name, g in df_steps.groupby("dataset", sort=False):
+        g = g.copy()
+        g["cbin"] = pd.cut(g["top1_3"], bins=CONF_BINS, right=False, labels=False)
+        for suf in _students_in(g):
+            g["dis"] = 1.0 - g[f"agree_{suf}"].astype(np.float64)
+            pt, lo, hi, n = _bin_bootstrap(g, "cbin", len(CONF_LABELS), "dis", rng)
+            for b, lbl in enumerate(CONF_LABELS):
+                rows.append(
+                    {
+                        "dataset": ds_name,
+                        "q": suf,
+                        "conf_bin": lbl,
+                        "n_steps": int(n[b]),
+                        "disagreement": float(pt[b]),
+                        "ci_low": float(lo[b]),
+                        "ci_high": float(hi[b]),
+                    }
+                )
+    return pd.DataFrame(rows)
+
+
 def compute_a2_a3_tables(df_steps: pd.DataFrame, seed: int = 42) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Compute A2 summary and A3 entropy-decile tables with instance-level 95% bootstrap CIs."""
     sum_rows = []
     for ds_name, g in df_steps.groupby("dataset", sort=False):
-        for q in (1, 2):
+        for q in _students_in(g):
             sum_rows.append(
                 {
                     "dataset": ds_name,
@@ -387,9 +468,9 @@ def compute_a2_a3_tables(df_steps: pd.DataFrame, seed: int = 42) -> Tuple[pd.Dat
                     "n_steps": len(g),
                     "n_instances": g["instance_id"].nunique(),
                     "agreement": float(g[f"agree_{q}"].mean()),
-                    "mean_kl": float(g[f"kl_{q}"].mean()),
+                    "mean_kl": float(g[f"kl_{q}"].mean()) if f"kl_{q}" in g.columns else float("nan"),
                     "tied_frac_pi3": float(g["tied_3"].mean()),
-                    "tied_frac_piq": float(g[f"tied_{q}"].mean()),
+                    "tied_frac_piq": float(g[f"tied_{q}"].mean()) if f"tied_{q}" in g.columns else float("nan"),
                 }
             )
     df_a2_sum = pd.DataFrame(sum_rows)
@@ -399,7 +480,7 @@ def compute_a2_a3_tables(df_steps: pd.DataFrame, seed: int = 42) -> Tuple[pd.Dat
     for ds_name, g in df_steps.groupby("dataset", sort=False):
         g = g.copy()
         inst_ids = g["instance_id"].unique()
-        for q in (1, 2):
+        for q in _students_in(g):
             dis = 1.0 - g[f"agree_{q}"].to_numpy(dtype=np.float64)
             sp_r, sp_p = _spearman_corr(g["norm_H_3"].to_numpy(dtype=np.float64), dis)
 
@@ -460,7 +541,14 @@ def _save_fig(fig, out_stem: Path) -> None:
     plt.close(fig)
 
 
-def plot_all_figures(df_a1: pd.DataFrame, df_slim: Optional[pd.DataFrame], df_steps: pd.DataFrame, df_a3: pd.DataFrame, fig_dir: Path) -> None:
+def plot_all_figures(
+    df_a1: pd.DataFrame,
+    df_slim: Optional[pd.DataFrame],
+    df_steps: pd.DataFrame,
+    df_a3: pd.DataFrame,
+    fig_dir: Path,
+    df_a3_top1: Optional[pd.DataFrame] = None,
+) -> None:
     """Generate IJCAI single-column (3.3 in) PDF+PNG figures."""
     # 1. A1: gap vs width (2x2 subplots)
     fig, axes = plt.subplots(2, 2, figsize=(3.3, 2.7), sharex=True)
@@ -531,9 +619,11 @@ def plot_all_figures(df_a1: pd.DataFrame, df_slim: Optional[pd.DataFrame], df_st
     fig, axes = plt.subplots(2, 2, figsize=(3.3, 2.7), sharex=True, sharey=True)
     sub_norm = df_a3[df_a3["entropy_type"] == "normalized"]
     for ax, (ds_name, _) in zip(axes.flat, DATASETS):
-        for q, c_key, lbl in ((1, "pi1", "π1 (d=16)"), (2, "pi2", "π2 (d=32)")):
+        for q, c_key, lbl, ls, mk in A3_STUDENTS:
             s = sub_norm[(sub_norm["dataset"] == ds_name) & (sub_norm["q"] == q)].sort_values("decile")
-            ax.plot(s["decile"], s["disagreement"], marker="o", color=COLORS[c_key], label=lbl)
+            if len(s) == 0:
+                continue
+            ax.plot(s["decile"], s["disagreement"], marker=mk, linestyle=ls, color=COLORS[c_key], label=lbl)
             ax.fill_between(s["decile"], s["ci_low"], s["ci_high"], color=COLORS[c_key], alpha=0.18)
         ax.set_title(ds_name, pad=2)
         ax.set_xticks([2, 4, 6, 8, 10])
@@ -546,6 +636,30 @@ def plot_all_figures(df_a1: pd.DataFrame, df_slim: Optional[pd.DataFrame], df_st
     fig.tight_layout(pad=0.5)
     _save_fig(fig, fig_dir / "a3_disagreement_vs_entropy")
 
+    # 5. A3: disagreement vs pi3 top-1 probability (same bins and x-axis as the E3A cost figure)
+    if df_a3_top1 is not None and len(df_a3_top1) > 0:
+        fig, axes = plt.subplots(2, 2, figsize=(3.3, 2.8), sharex=True, sharey=True)
+        x_idx = np.arange(len(CONF_LABELS))
+        for ax, (ds_name, _) in zip(axes.flat, DATASETS):
+            for q, c_key, lbl, ls, mk in A3_STUDENTS:
+                s = df_a3_top1[(df_a3_top1["dataset"] == ds_name) & (df_a3_top1["q"] == q)]
+                if len(s) == 0:
+                    continue
+                s = s.set_index("conf_bin").reindex(CONF_LABELS)
+                ax.plot(x_idx, s["disagreement"], marker=mk, linestyle=ls, color=COLORS[c_key], label=lbl)
+                ax.fill_between(x_idx, s["ci_low"], s["ci_high"], color=COLORS[c_key], alpha=0.15)
+            ax.set_title(ds_name, pad=2)
+            ax.set_xticks(x_idx)
+            ax.set_xticklabels(CONF_LABELS, rotation=30)
+            ax.grid(alpha=0.25, linewidth=0.4)
+        axes[1, 0].set_xlabel("π3 top-1 probability")
+        axes[1, 1].set_xlabel("π3 top-1 probability")
+        axes[0, 0].set_ylabel("Disagreement rate")
+        axes[1, 0].set_ylabel("Disagreement rate")
+        axes[0, 0].legend(frameon=False, loc="upper right")
+        fig.tight_layout(pad=0.5)
+        _save_fig(fig, fig_dir / "a3_disagreement_vs_top1")
+
 
 def write_readme(
     out_md: Path,
@@ -554,8 +668,10 @@ def write_readme(
     df_a1: pd.DataFrame,
     df_a2: pd.DataFrame,
     df_a3: pd.DataFrame,
+    df_a3_top1: Optional[pd.DataFrame] = None,
 ) -> None:
     """Write analysis/README_A1_A3.md populated from measured results."""
+    pol = {"1": "π1", "2": "π2", "indep": "Indep. d=16"}
     out_md.parent.mkdir(parents=True, exist_ok=True)
 
     # Reproduction check for trained widths (own head)
@@ -580,7 +696,7 @@ def write_readme(
     a2_lines = []
     for r in df_a2.itertuples(index=False):
         a2_lines.append(
-            f"| {r.dataset} | π{r.q} | {r.n_steps} | {r.agreement*100:.2f}% | {r.mean_kl:.4f} | "
+            f"| {r.dataset} | {pol[str(r.q)]} | {r.n_steps} | {r.agreement*100:.2f}% | {r.mean_kl:.4f} | "
             f"{r.tied_frac_pi3*100:.2f}% | {r.tied_frac_piq*100:.2f}% |"
         )
 
@@ -589,9 +705,24 @@ def write_readme(
     for r in sp_sub.itertuples(index=False):
         d10 = df_a3[(df_a3["entropy_type"] == "normalized") & (df_a3["dataset"] == r.dataset) & (df_a3["q"] == r.q) & (df_a3["decile"] == 10)].iloc[0]
         sp_lines.append(
-            f"| {r.dataset} | π{r.q} | {r.disagreement*100:.2f}% [{r.ci_low*100:.2f}, {r.ci_high*100:.2f}] | "
+            f"| {r.dataset} | {pol[str(r.q)]} | {r.disagreement*100:.2f}% [{r.ci_low*100:.2f}, {r.ci_high*100:.2f}] | "
             f"{d10['disagreement']*100:.2f}% [{d10['ci_low']*100:.2f}, {d10['ci_high']*100:.2f}] | {r.spearman_r:.4f} (p={r.spearman_p:.2e}) |"
         )
+
+    top1_lines = []
+    if df_a3_top1 is not None and len(df_a3_top1) > 0:
+        for (ds_name, q), g in df_a3_top1.groupby(["dataset", "q"], sort=False):
+            cells = [
+                f"{r.disagreement*100:.1f}% (n={r.n_steps})" if r.n_steps > 0 else "–"
+                for r in g.set_index("conf_bin").reindex(CONF_LABELS).reset_index().itertuples(index=False)
+            ]
+            top1_lines.append(f"| {ds_name} | {pol[str(q)]} | " + " | ".join(cells) + " |")
+    top1_md = (
+        "### A3: Disagreement by π3 Top-1 Probability (same bins as E3A)\n"
+        "| Dataset | Policy | " + " | ".join(CONF_LABELS) + " |\n"
+        "| :--- | :---: |" + " :---: |" * len(CONF_LABELS) + "\n"
+        + "\n".join(top1_lines) + "\n"
+    ) if top1_lines else ""
 
     md = f"""# Probing Analyses A1–A3 (`exp_v5`, SD1 10×5 Checkpoint)
 
@@ -626,11 +757,13 @@ Checkpoint: `{ckpt_path}`
 | :--- | :---: | :---: | :---: | :---: |
 {chr(10).join(sp_lines)}
 
+{top1_md}
 ### Figures
 - `figures/a1_gap_vs_width.pdf` (`.png`)
 - `figures/a2_agreement_vs_progress.pdf` (`.png`)
 - `figures/a2_agreement_vs_nfeasible.pdf` (`.png`)
 - `figures/a3_disagreement_vs_entropy.pdf` (`.png`)
+- `figures/a3_disagreement_vs_top1.pdf` (`.png`): same x-axis as `figures/e3_disagreement_cost`
 
 ## 4. Factual Summary
 - Across all four datasets, width `d=8` exhibits the highest optimality gap, and gap drops sharply at `d=16` (the first trained width).
@@ -650,6 +783,8 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--ckpt", type=str, default="MatSched/checkpoints/exp_v5/sd1_10x5/best.pt")
     p.add_argument("--slimmable_ckpt", type=str, default="MatSched/checkpoints/exp_v5/ctrl_slimmable_10x5/best.pt")
+    p.add_argument("--indep_ckpt", type=str, default="MatSched/checkpoints/exp_v5/abl_standalone_d16_10x5/best.pt",
+                   help="Independently trained d=16 policy, shown as a dashed line in A3 (empty string to skip)")
     p.add_argument("--timing_n", type=int, default=10, help="Instances per dataset for batch_size=1 GPU/CPU timing")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--reuse", action="store_true",
@@ -701,12 +836,31 @@ def main() -> None:
         if df_slim is not None:
             df_slim.to_csv(slim_csv, index=False)
 
+    indep_mod = None
+    indep_p = (REPO_ROOT / args.indep_ckpt) if args.indep_ckpt else None
+    if indep_p is not None and indep_p.exists():
+        i_ckpt = torch.load(indep_p, map_location="cpu")
+        i_cfg = dict(i_ckpt["cfg"]["model"])
+        if i_cfg.get("K", 2) != K:
+            raise ValueError(f"Independent model K={i_cfg.get('K', 2)} != nested K={K}")
+        indep_mod = MatSchedNet(**i_cfg).to(device)
+        indep_mod.load_state_dict(i_ckpt["model"])
+        indep_mod.eval()
+    elif indep_p is not None:
+        print(f"[A2/A3] Independent d=16 checkpoint not found, skipping dashed line: {indep_p}")
+
+    df_steps = None
     if args.reuse and (steps_pq.exists() or steps_csv.exists()):
         df_steps = pd.read_parquet(steps_pq) if steps_pq.exists() else pd.read_csv(steps_csv)
-        print("[reuse] loaded A2/A3 step records")
-    else:
+        missing = [c for c in ("top1_3",) + (("agree_indep",) if indep_mod is not None else ()) if c not in df_steps.columns]
+        if missing:
+            print(f"[reuse] saved step records lack {missing}; rerunning the A2/A3 rollout")
+            df_steps = None
+        else:
+            print("[reuse] loaded A2/A3 step records")
+    if df_steps is None:
         eval_mod = model_gpu if model_gpu is not None else model_cpu
-        df_steps = run_a2_a3_rollout(eval_mod, K, env, loaded_datasets, device)
+        df_steps = run_a2_a3_rollout(eval_mod, K, env, loaded_datasets, device, indep_mod=indep_mod)
         try:
             df_steps.to_parquet(steps_pq, index=False)
         except Exception:
@@ -715,9 +869,11 @@ def main() -> None:
     df_a2_sum, df_a3 = compute_a2_a3_tables(df_steps, seed=args.seed)
     df_a2_sum.to_csv(res_dir / "a2_summary.csv", index=False)
     df_a3.to_csv(res_dir / "a3_by_entropy.csv", index=False)
+    df_a3_top1 = compute_a3_by_top1(df_steps, seed=args.seed)
+    df_a3_top1.to_csv(res_dir / "a3_by_top1.csv", index=False)
 
-    plot_all_figures(df_a1, df_slim, df_steps, df_a3, fig_dir)
-    write_readme(REPO_ROOT / "analysis" / "README_A1_A3.md", args.ckpt, args.timing_n, df_a1, df_a2_sum, df_a3)
+    plot_all_figures(df_a1, df_slim, df_steps, df_a3, fig_dir, df_a3_top1)
+    write_readme(REPO_ROOT / "analysis" / "README_A1_A3.md", args.ckpt, args.timing_n, df_a1, df_a2_sum, df_a3, df_a3_top1)
     print("All A1-A3 results, figures, and analysis/README_A1_A3.md generated cleanly.")
 
 
