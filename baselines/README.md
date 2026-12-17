@@ -10,6 +10,7 @@ here except for the ReSched comparison (`MatSched/evaluate.py --mode resched` an
 | `resched_ppo/` | ReSched (PPO) and PF-UNet (`resched_ppo/pfunet/`) | [ReSched, ICLR 2026](https://openreview.net/forum?id=s5pWbwf2tk), MIT licence; PF-UNet added in this repository |
 | `resched_reinforce/` | ReSched (REINFORCE); also runs PF-UNet | ReSched |
 | `pgmpo/` | PGMPO (DANIEL backbone + bit-conditioned policies) | PGMPO |
+| `mcga_megnn/` | MCGA-PPO (*Applied Soft Computing* 2025) and ME-GNN (*Computers & Industrial Engineering* 2024) | Reimplemented on shared `FJSPEnv` equal-budget PPO protocol |
 
 Pretrained ReSched checkpoints are in `ckpt/PPO/` and `ckpt/REINFORCE/{FJSP,JSSP,FFSP}/`
 (see `ckpt/README.md` for the `Old-*.pth` compatibility note).
