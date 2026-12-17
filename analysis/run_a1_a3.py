@@ -62,6 +62,8 @@ COLORS = {"pi1": "#1f77b4", "pi2": "#ff7f0e", "pi3": "#2ca02c", "slim": "#7f7f7f
 # pi3 top-1 probability bins: identical to analysis/run_e234.py so A3 and E3A share one x-axis
 CONF_BINS = [0.0, 0.3, 0.5, 0.7, 0.9, 1.0001]
 CONF_LABELS = ["<0.3", "0.3-0.5", "0.5-0.7", "0.7-0.9", ">=0.9"]
+# Bins with fewer pi3 steps than this are drawn with open markers and flagged in the README
+MIN_BIN_STEPS = 200
 
 # Students compared against pi3 in A3: (column suffix, color key, label, linestyle, marker)
 A3_STUDENTS = [
@@ -541,6 +543,17 @@ def _save_fig(fig, out_stem: Path) -> None:
     plt.close(fig)
 
 
+def _a2_legend(fig, styles: dict) -> None:
+    """One legend above both A2 panels: colour = student, line style = dataset."""
+    from matplotlib.lines import Line2D
+    handles = [Line2D([], [], color=COLORS["pi1"], label="π1 (d=16)"),
+               Line2D([], [], color=COLORS["pi2"], label="π2 (d=32)")]
+    handles += [Line2D([], [], color="#555555", linestyle=ls, label=ds) for ds, ls in styles.items()]
+    fig.tight_layout(pad=0.5, rect=(0, 0, 1, 0.84))
+    fig.legend(handles=handles, loc="upper center", ncol=3, frameon=False,
+               bbox_to_anchor=(0.5, 1.0), handlelength=2.2, columnspacing=1.0)
+
+
 def plot_all_figures(
     df_a1: pd.DataFrame,
     df_slim: Optional[pd.DataFrame],
@@ -582,17 +595,16 @@ def plot_all_figures(
     xs = np.linspace(0.05, 0.95, 10)
     for ds_name, ls in styles.items():
         g = df_p[df_p["dataset"] == ds_name].groupby("pbin")
-        ax1.plot(xs, g["agree_1"].mean().reindex(range(10)), linestyle=ls, color=COLORS["pi1"], label=f"π1 ({ds_name})" if ls == "-" else None)
-        ax1.plot(xs, g["agree_2"].mean().reindex(range(10)), linestyle=ls, color=COLORS["pi2"], label=f"π2 ({ds_name})" if ls == "-" else None)
+        ax1.plot(xs, g["agree_1"].mean().reindex(range(10)), linestyle=ls, color=COLORS["pi1"])
+        ax1.plot(xs, g["agree_2"].mean().reindex(range(10)), linestyle=ls, color=COLORS["pi2"])
         ax2.plot(xs, g["kl_1"].mean().reindex(range(10)), linestyle=ls, color=COLORS["pi1"])
         ax2.plot(xs, g["kl_2"].mean().reindex(range(10)), linestyle=ls, color=COLORS["pi2"])
     ax1.set_ylabel("Top-1 Agreement")
     ax2.set_ylabel("Mean KL")
     ax2.set_xlabel("Episode progress t / T")
-    ax1.legend(frameon=False, ncol=2)
     ax1.grid(alpha=0.25, linewidth=0.4)
     ax2.grid(alpha=0.25, linewidth=0.4)
-    fig.tight_layout(pad=0.5)
+    _a2_legend(fig, styles)
     _save_fig(fig, fig_dir / "a2_agreement_vs_progress")
 
     # 3. A2: agreement & KL vs |A_t| (10 quantile bins)
@@ -602,17 +614,16 @@ def plot_all_figures(
         sub["fbin"] = pd.qcut(sub["n_feasible"].rank(method="first"), q=10, labels=False)
         g = sub.groupby("fbin")
         xb = np.arange(1, 11)
-        ax1.plot(xb, g["agree_1"].mean().reindex(range(10)), linestyle=ls, color=COLORS["pi1"], label=f"π1" if ls == "-" else None)
-        ax1.plot(xb, g["agree_2"].mean().reindex(range(10)), linestyle=ls, color=COLORS["pi2"], label=f"π2" if ls == "-" else None)
+        ax1.plot(xb, g["agree_1"].mean().reindex(range(10)), linestyle=ls, color=COLORS["pi1"])
+        ax1.plot(xb, g["agree_2"].mean().reindex(range(10)), linestyle=ls, color=COLORS["pi2"])
         ax2.plot(xb, g["kl_1"].mean().reindex(range(10)), linestyle=ls, color=COLORS["pi1"])
         ax2.plot(xb, g["kl_2"].mean().reindex(range(10)), linestyle=ls, color=COLORS["pi2"])
     ax1.set_ylabel("Top-1 Agreement")
     ax2.set_ylabel("Mean KL")
     ax2.set_xlabel("|A_t| quantile decile")
-    ax1.legend(frameon=False, ncol=2)
     ax1.grid(alpha=0.25, linewidth=0.4)
     ax2.grid(alpha=0.25, linewidth=0.4)
-    fig.tight_layout(pad=0.5)
+    _a2_legend(fig, styles)
     _save_fig(fig, fig_dir / "a2_agreement_vs_nfeasible")
 
     # 4. A3: disagreement vs normalized pi3 entropy deciles (2x2 subplots with 95% bootstrap CI)
@@ -648,16 +659,31 @@ def plot_all_figures(
                 s = s.set_index("conf_bin").reindex(CONF_LABELS)
                 ax.plot(x_idx, s["disagreement"], marker=mk, linestyle=ls, color=COLORS[c_key], label=lbl)
                 ax.fill_between(x_idx, s["ci_low"], s["ci_high"], color=COLORS[c_key], alpha=0.15)
+                # Sparse bins: open marker so a jump there is not read as a trend
+                n = s["n_steps"].fillna(0).to_numpy()
+                sparse = n < MIN_BIN_STEPS
+                if sparse.any():
+                    ax.plot(x_idx[sparse], s["disagreement"].to_numpy()[sparse], marker=mk, linestyle="none",
+                            markerfacecolor="white", markeredgecolor=COLORS[c_key], zorder=3)
+            # Steps per bin (identical for every student: all are scored on the same pi3 states)
+            s_n = df_a3_top1[df_a3_top1["dataset"] == ds_name].groupby("conf_bin")["n_steps"].max().reindex(CONF_LABELS)
+            for xi, n in zip(x_idx, s_n.fillna(0).astype(int)):
+                ax.annotate(f"{n / 1000:.1f}k" if n >= 10000 else f"{n}", (xi, 0), xycoords=("data", "axes fraction"), xytext=(0, 1.5),
+                            textcoords="offset points", ha="center", va="bottom", fontsize=4.5, color="#666666")
             ax.set_title(ds_name, pad=2)
             ax.set_xticks(x_idx)
+            ax.set_xlim(-0.45, len(CONF_LABELS) - 0.55)
             ax.set_xticklabels(CONF_LABELS, rotation=30)
             ax.grid(alpha=0.25, linewidth=0.4)
-        axes[1, 0].set_xlabel("π3 top-1 probability")
-        axes[1, 1].set_xlabel("π3 top-1 probability")
+        axes[0, 0].set_ylim(bottom=-0.16)  # shared y: room for the per-bin step counts
+        axes[0, 0].set_yticks([0.0, 0.25, 0.5, 0.75])
         axes[0, 0].set_ylabel("Disagreement rate")
         axes[1, 0].set_ylabel("Disagreement rate")
-        axes[0, 0].legend(frameon=False, loc="upper right")
-        fig.tight_layout(pad=0.5)
+        handles, labels = axes[0, 0].get_legend_handles_labels()
+        fig.tight_layout(pad=0.5, rect=(0, 0.04, 1, 0.92))
+        fig.supxlabel("π3 top-1 probability (grey: π3 steps per bin; open marker: < "
+                      f"{MIN_BIN_STEPS} steps)", fontsize=7, y=0.0)
+        fig.legend(handles, labels, loc="upper center", ncol=3, frameon=False, bbox_to_anchor=(0.5, 1.0))
         _save_fig(fig, fig_dir / "a3_disagreement_vs_top1")
 
 
@@ -724,6 +750,54 @@ def write_readme(
         + "\n".join(top1_lines) + "\n"
     ) if top1_lines else ""
 
+    # Own head vs l3_sliced at the trained student widths, stated from the numbers (not asserted)
+    ovs = []
+    for d in (16, 32):
+        cells = []
+        for ds_name, _ in DATASETS:
+            sel = df_a1[(df_a1["dataset"] == ds_name) & (df_a1["width"] == d)].set_index("head_rule")["gap"]
+            if {"own", "l3_sliced"} <= set(sel.index):
+                cells.append(f"{ds_name} {sel['own']:.2f}% vs {sel['l3_sliced']:.2f}%")
+        if cells:
+            ovs.append(f"  - d={d}: " + "; ".join(cells))
+    own_vs_sliced_md = (
+        "- Own level head vs `l3_sliced` at the trained student widths (gap, own vs sliced). "
+        "The sliced level-3 head is **not** a substitute for a trained head; compare the d=16 row:\n"
+        + "\n".join(ovs)
+    ) if ovs else ""
+
+    # Untrained widths: is l3_sliced at width w worse than at the nearest narrower trained width?
+    trained = (16, 32, 64)
+    sl = df_a1[df_a1["head_rule"] == "l3_sliced"].set_index(["dataset", "width"])["gap"]
+    nm = []
+    for ds_name, _ in DATASETS:
+        worse = []
+        for w in sorted(df_a1["width"].unique()):
+            below = [t for t in trained if t < w]
+            if w in trained or not below or (ds_name, w) not in sl.index:
+                continue
+            t = below[-1]
+            if sl[(ds_name, w)] > sl[(ds_name, t)]:
+                worse.append(f"d={int(w)}")
+        if worse:
+            nm.append(f"{ds_name}: {', '.join(worse)}")
+    nonmono_md = (
+        "- Untrained widths sliced from the level-3 model are worse than the next narrower trained width "
+        "(" + "; ".join(nm) + "), so widths between 16/32/64 are not usable operating points."
+    ) if nm else "- Every untrained width is at least as good as the next narrower trained width."
+
+    # Sparse confidence bins in the top-1 table
+    sparse_md = ""
+    if df_a3_top1 is not None and len(df_a3_top1) > 0:
+        sp = (df_a3_top1.groupby(["dataset", "conf_bin"], sort=False)["n_steps"].max().reset_index())
+        sp = sp[sp["n_steps"] < MIN_BIN_STEPS]
+        if len(sp):
+            sparse_md = (
+                f"- Sparse π3 top-1 bins (< {MIN_BIN_STEPS} steps; open markers in the figure, wide CIs): "
+                + ", ".join(f"{r.dataset} {r.conf_bin} (n={int(r.n_steps)})" for r in sp.itertuples(index=False))
+                + "."
+            )
+
     md = f"""# Probing Analyses A1–A3 (`exp_v5`, SD1 10×5 Checkpoint)
 
 Checkpoint: `{ckpt_path}`
@@ -767,9 +841,11 @@ Checkpoint: `{ckpt_path}`
 
 ## 4. Factual Summary
 - Across all four datasets, width `d=8` exhibits the highest optimality gap, and gap drops sharply at `d=16` (the first trained width).
-- For trained widths `(16, 32)`, `own` level heads and `l3_sliced` produce closely matched gaps (recorded side-by-side in `results/a1_width_sweep.csv`).
+{own_vs_sliced_md}
+{nonmono_md}
 - Step-wise agreement between `πq` and `π3` is consistently higher for `π2` (`d=32`) than for `π1` (`d=16`), with lower `KL(π3 || πq)` across all four datasets.
 - Disagreement between `πq` and `π3` increases from the lowest-entropy decile (Decile 1) to the highest-entropy decile (Decile 10) of normalized `H(π3)`, with positive Spearman correlation across datasets.
+{sparse_md}
 
 ## 5. Rerun Command
 ```bash
@@ -789,7 +865,25 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--reuse", action="store_true",
                    help="Load saved A1 / A2-A3 results instead of recomputing them")
+    p.add_argument("--plots_only", action="store_true",
+                   help="Redraw figures and README from results/*.csv only (no checkpoint, no rollout)")
     args = p.parse_args()
+
+    if args.plots_only:
+        res_dir, fig_dir = REPO_ROOT / "results", REPO_ROOT / "figures"
+        steps_pq = res_dir / "a23_steps.parquet"
+        df_steps = pd.read_parquet(steps_pq) if steps_pq.exists() else pd.read_csv(res_dir / "a23_steps.csv")
+        df_a1 = pd.read_csv(res_dir / "a1_width_sweep.csv")
+        slim_csv = res_dir / "a1_slimmable.csv"
+        df_slim = pd.read_csv(slim_csv) if slim_csv.exists() else None
+        df_a2_sum = pd.read_csv(res_dir / "a2_summary.csv", dtype={"q": str})
+        df_a3 = pd.read_csv(res_dir / "a3_by_entropy.csv", dtype={"q": str})
+        df_a3_top1 = pd.read_csv(res_dir / "a3_by_top1.csv", dtype={"q": str})
+        plot_all_figures(df_a1, df_slim, df_steps, df_a3, fig_dir, df_a3_top1)
+        write_readme(REPO_ROOT / "analysis" / "README_A1_A3.md", args.ckpt, args.timing_n,
+                     df_a1, df_a2_sum, df_a3, df_a3_top1)
+        print("[plots_only] figures and analysis/README_A1_A3.md redrawn from saved CSVs")
+        return
 
     ckpt_path = (REPO_ROOT / args.ckpt).resolve()
     ckpt = torch.load(ckpt_path, map_location="cpu")
