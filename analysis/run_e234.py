@@ -176,7 +176,8 @@ def replay_and_branch_batch(
             need_finisher = (u > t_br).any()
             if need_finisher:
                 lp_fin, _ = finisher_model(inp, level=finisher_level)
-                fin_act = lp_fin.argmax(dim=-1)
+                elig_b = inp["elig"].flatten(1)
+                fin_act = torch.where(elig_b, lp_fin.float(), torch.full_like(lp_fin.float(), float("-inf"))).argmax(dim=-1)
             else:
                 fin_act = torch.zeros((bs,), dtype=torch.long, device=device)
 
@@ -248,6 +249,7 @@ def run_e3a_for_arm(
     rows = []
 
     for ds_name, (ds, _) in loaded_datasets.items():
+        n_mismatch, n_branched = 0, 0
         for gid, j1, o1, d1, dep1, c1 in iter_single_instances(ds):
             env.load_data(1, j1, o1, d1, dep1, c1)
             state = env.reset_state()
@@ -263,16 +265,19 @@ def run_e3a_for_arm(
                 lp_t, _ = teacher_mod(inp, level=teacher_lv)
                 pt = lp_t[0].float().exp()
                 pt_masked = torch.where(elig_flat, pt, torch.tensor(-1.0, device=device))
-                top_vals, top_idx = torch.topk(pt_masked, k=min(2, len(pt_masked)))
-                a_tea = int(top_idx[0].item())
-                p_top1 = float(top_vals[0].item())
+                # argmax, not topk: on exact ties torch.topk may return a different index than the
+                # argmax the replay finisher uses, which would make the replay diverge.
+                a_tea = int(pt_masked.argmax().item())
+                p_top1 = float(pt_masked[a_tea].item())
 
                 lp_s, _ = student_mod(inp, level=student_lv)
                 ps = torch.where(elig_flat, lp_s[0].float().exp(), torch.tensor(-1.0, device=device))
                 a_stu = int(ps.argmax().item())
 
                 if a_stu != a_tea and len(valid_idx) >= 2:
-                    a_2nd = int(top_idx[1].item())
+                    pt_wo_top = pt_masked.clone()
+                    pt_wo_top[a_tea] = -2.0
+                    a_2nd = int(pt_wo_top.argmax().item())
                     other_valid = [int(v.item()) for v in valid_idx if int(v.item()) != a_tea]
                     a_rand = int(rng.choice(other_valid))
                     candidates.append((t, conf_bin_label(p_top1), p_top1, a_tea, a_stu, a_2nd, a_rand))
@@ -316,10 +321,18 @@ def run_e3a_for_arm(
 
             for idx_p, (t_b, blbl, p_top1, a_tea, a_stu, a_2nd, a_rand) in enumerate(picked):
                 c_rep_tea, c_stu, c_2nd, c_rnd = mks[4 * idx_p : 4 * idx_p + 4]
-                if abs(c_rep_tea - c_tea_orig) > 1e-6:
-                    raise AssertionError(
-                        f"[E3A Replay Check Failed] {ds_name} inst={gid} t={t_b}: replay={c_rep_tea} != orig={c_tea_orig}"
+                # All four branches of step t_b are finished by the teacher in the SAME batch, so they are
+                # compared against that batch's teacher branch. It should equal the original rollout; if a
+                # near-tie flipped under batched numerics it does not, and we record it instead of aborting.
+                mismatch = abs(c_rep_tea - c_tea_orig)
+                if mismatch > 1e-6:
+                    n_mismatch += 1
+                    print(
+                        f"[E3A WARN] {ds_name} inst={gid} t={t_b}: teacher replay={c_rep_tea} != original={c_tea_orig} "
+                        "(near-tie flipped in batched replay); costs use the replayed teacher as reference"
                     )
+                c_ref = c_rep_tea
+                n_branched += 1
                 rows.append(
                     {
                         "arm": arm_name,
@@ -330,14 +343,17 @@ def run_e3a_for_arm(
                         "T": len(tea_actions),
                         "conf_bin": blbl,
                         "teacher_top1": p_top1,
-                        "c_teacher": c_tea_orig,
-                        "delta_student_pct": 100.0 * (c_stu - c_tea_orig) / c_tea_orig,
-                        "delta_second_pct": 100.0 * (c_2nd - c_tea_orig) / c_tea_orig,
-                        "delta_random_pct": 100.0 * (c_rnd - c_tea_orig) / c_tea_orig,
+                        "c_teacher": c_ref,
+                        "c_teacher_original": c_tea_orig,
+                        "replay_mismatch": mismatch,
+                        "delta_student_pct": 100.0 * (c_stu - c_ref) / c_ref,
+                        "delta_second_pct": 100.0 * (c_2nd - c_ref) / c_ref,
+                        "delta_random_pct": 100.0 * (c_rnd - c_ref) / c_ref,
                         "student_is_second": int(a_stu == a_2nd),
                     }
                 )
-        print(f"[E3A] Completed {arm_name} ({student_tag}) on {ds_name} (replay assertions passed)")
+        print(f"[E3A] Completed {arm_name} ({student_tag}) on {ds_name} "
+              f"({n_mismatch} replay mismatches out of {n_branched} branched steps)")
 
     return pd.DataFrame(rows)
 
