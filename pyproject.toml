@@ -1,7 +1,7 @@
 [project]
 name = "matsched"
 version = "0.1.0"
-description = "MatSched-Net and ReSched baselines for Flexible Job Shop and Job Shop Scheduling"
+description = "MatSched-Net: nested (Matryoshka) multi-width scheduling policies for FJSP/JSSP, with ReSched, PF-UNet and PGMPO baselines"
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
 dependencies = [
@@ -17,6 +17,10 @@ dependencies = [
 solver = ["ortools>=9.10"]
 pyg = ["torch-geometric>=2.5"]
 all = ["ortools>=9.10", "torch-geometric>=2.5"]
+dev = ["pytest>=8"]
 
 [tool.uv]
 package = false
+
+[tool.pytest.ini_options]
+testpaths = ["MatSched/tests"]

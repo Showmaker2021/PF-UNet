@@ -1,176 +1,103 @@
-# ReSched: Rethinking Flexible Job Shop Scheduling from a Transformer-based Architecture with Simplified States
+# MatSched-Net
 
-This repository is the official implementation of the paper 
-[**ReSched: Rethinking Flexible Job Shop Scheduling from a Transformer-based Architecture with Simplified States**](https://openreview.net/forum?id=s5pWbwf2tk).
+**Nested (Matryoshka) multi-width dispatching policies for Flexible Job Shop Scheduling.**
 
-![Framework](./ReSched_framework.png)
+MatSched-Net trains three dispatching policies π¹, π², π³ of widths **16, 32 and 64** inside
+**one checkpoint** (227,172 parameters). The narrower policies are leading-channel prefixes of
+the widest one. π³ is trained with reinforcement learning (PPO), and π¹ and π² learn from it by
+prefix distillation, both on π³'s own states and on a mixed-capacity buffer (B_mix) of the
+states the narrower policies reach themselves. At test time one level `q ∈ {1, 2, 3}` is
+picked for the whole episode, trading solution quality for compute without retraining.
 
-We would be glad if you cite our paper when using this work : )
-```bibtex
-@inproceedings{
-  xiaoresched,
-  title={RESCHED: Rethinking Flexible Job Shop Scheduling from a Transformer-based Architecture with Simplified States},
-  author={Xiao, Xiangjie and Cao, Zhiguang and Zhang, Cong and Song, Wen},
-  booktitle={The Fourteenth International Conference on Learning Representations},
-  year={2026}
-  url={https://openreview.net/forum?id=s5pWbwf2tk}
-}
-```
+The repository also contains the baselines it is compared with (ReSched, PF-UNet, PGMPO) and the
+scripts behind every experiment and analysis.
 
-## Quick Start
-
-### 1. Choose an Algorithm
-
-Run the code inside the corresponding algorithm directory:
-
-```bash
-cd REINFORCE
-python SchedulingMain.py
-```
-
-or:
-
-```bash
-cd PPO
-python SchedulingMain.py
-```
-
-### 2. Choose a Problem Type
-
-Modify the following line in `SchedulingMain.py`:
-
-```python
-PROBLEM = 'fjsp'   # 'fjsp', 'jssp', 'ffsp'
-```
-
-The program will then automatically load the matching configuration file from `configs/`.
-
-### 3. Test an Existing Model
-
-To evaluate a pretrained model, check the corresponding `configs/*.py` file:
-
-```python
-runner_params = {
-    'test_only': True,
-    'checkpoint': None,
-    'model_path': '...'
-}
-```
-
-Where:
-
-- `test_only=True` means training is skipped and the model is evaluated directly
-- `model_path` points to the `.pth` file to load
-- `checkpoint` can be used to resume from an existing experiment directory
-
-### 4. Train a New Model
-
-To train a model, update the configuration as follows:
-
-```python
-runner_params = {
-    'test_only': False,
-    'checkpoint': None,
-    'model_path': None
-}
-```
-
-## Overview
-
-This repository contains reinforcement learning based code for solving scheduling problems. 
-It currently includes two training strategies:
-
-- `PPO`
-- `REINFORCE`
-
-Both implementations share the same problem formulation and overall execution pipeline. The main difference is the training algorithm. The project currently supports the following scheduling problems:
-
-- `JSSP`: Job Shop Scheduling Problem
-- `FJSP`: Flexible Job Shop Scheduling Problem
-- `FFSP`: Flexible Flow Shop Scheduling Problem
-
-### 1. Project Structure
+## Repository layout
 
 ```text
-ReSched-github/
-├─ PPO/                        # PPO-based implementation
-├─ REINFORCE/                  # REINFORCE-based implementation
-├─ data/                       # Datasets and Open benchmarks
-│  ├─ JSSP/
-│  ├─ FJSP/
-│  └─ FFSP/
-├─ ckpt/                       # Pretrained weights and old model files
-├─ result/                     # Experimental output results, logs, and source code snapshots
-└─ README.md
+.
+├── MatSched/                  MatSched-Net (the method)
+│   ├── model.py               MatSchedNet: nested encoder + per-level policy heads
+│   ├── nested.py              Prefix-safe layers (NLinear, NTriLinear, NRMSNorm, attention, FFN)
+│   ├── adapter.py             Environment state -> job / machine / feasible-pair tokens
+│   ├── rollout.py             Batched rollouts, GAE / returns, minibatching
+│   ├── mixed_rollout.py       Mixed-capacity rollout for the B_mix distillation buffer (training only)
+│   ├── train_ppo.py           Training: PPO/REINFORCE on π³ + prefix distillation
+│   ├── evaluate.py            Fixed-level evaluation (greedy / best-of-N) and ReSched comparison
+│   ├── profile_model.py       Parameters, FLOPs and CUDA latency per level
+│   ├── configs/matsched_fjsp.py  Environments, dataset loaders, default hyper-parameters
+│   ├── controls/              Control baselines (pruning, conventional KD, multi-width ReSched)
+│   └── tests/                 Unit and smoke tests
+├── envs/                      FJSP / JSSP / FFSP simulators used by MatSched-Net
+├── scripts/exp_v5/            Training and evaluation scripts for every paper experiment
+├── analysis/                  Inference-only analyses A1–A3, E2–E4 (figures + tables)
+├── baselines/                 ReSched (PPO, REINFORCE), PF-UNet, PGMPO; see baselines/README.md
+├── docs/                      ARCHITECTURE.md, EXPERIMENTS.md, ANALYSIS.md
+├── data/                      FJSP (SD1, SD2, benchmarks, validation sets, OR-Tools references) and JSSP
+├── ckpt/                      Pretrained ReSched checkpoints
+└── archive/                   Superseded code and notes (not maintained); see archive/README.md
 ```
 
-### 2. Core Code Organization
+MatSched-Net's own checkpoints are written to `MatSched/checkpoints/` (git-ignored).
 
-The internal structure of `PPO/` and `REINFORCE/` is almost identical and can be understood through the following modules:
+## Installation
 
-- `SchedulingMain.py`
-  Entry point of the project. It selects the target problem type, such as `fjsp`, `jssp`, or `ffsp`.
-- `configs/`
-  Configuration files for environment settings, model settings, training settings, test settings, logging settings, and dataset loading logic.
-- `SchedulingRunner.py`
-  Main pipeline controller. It initializes the environment, model, trainer, and datasets, and manages training, validation, testing, and checkpoint handling.
-- `SchedulingEnvironment.py`
-  Scheduling environment implementation. It defines state representation, action execution, reward calculation, and makespan updates.
-- `SchedulingModel.py`
-  Policy network for scheduling decisions. It maps the current state to action probabilities. In PPO, it also includes a value estimation branch.
-- `Trainer`
-  Reinforcement learning training module. PPO uses `PPOTrainer.py`, while REINFORCE uses `REINFORCETrainer.py`.
-- `SchedulingEvaluator.py`
-  Evaluation and inference module for validation and test datasets.
-- `SchedulingGenerator.py` / `SD1FJSPGenerator.py`
-  Random instance generation and problem-specific data construction modules.
-- `cp_sat.py`
-  OR-Tools CP-SAT solver used as a baseline for comparison with reinforcement learning methods.
-- `utils.py`
-  Shared utilities for logging, random seed control, dataset loading, baseline loading, and checkpoint management.
+Python 3.10–3.12:
 
+```bash
+pip install torch numpy scipy pandas matplotlib tqdm
+pip install pytest        # optional, for the tests
+```
 
-### 3. Dataset Layout
+`pyproject.toml` lists the same dependencies (for `uv sync`). The code runs from the source
+tree; it is not an installable package. The datasets are included under `data/`.
 
-The `data/` directory is organized by problem type:
+## Quick start
 
-- `data/JSSP/L2D/`
-  JSSP datasets and benchmark instances.
-- `data/FJSP/TNNLS/`
-  FJSP datasets, benchmark instances, validation data, and OR baseline solutions.
-- `data/FFSP/Matnet/`
-  FFSP dataset files.
+Evaluate a trained model at each capacity level (add `--cpu` on a machine without CUDA):
 
-Each configuration file loads the corresponding dataset paths automatically.
+```bash
+for q in 1 2 3; do
+  python MatSched/evaluate.py --ckpt MatSched/checkpoints/exp_v5/sd1_10x5/best.pt --level $q \
+    --datasets data/FJSP/TNNLS/SD1/10x5 data/FJSP/TNNLS/BenchData/Brandimarte
+done
+```
 
-### 4. Pretrained Checkpoints and Results
+Train the main SD1 10×5 model (needs a CUDA GPU; takes hours):
 
-- `ckpt/`
-  Stores pretrained model weights.
-- `result/`
-  Stores experiment outputs, usually including log files and source snapshots by using `'save_file': True`.
+```bash
+bash scripts/exp_v5/train_sd1_10x5.sh
+```
 
-During training, logs and model files are automatically saved under timestamped directories in `result/`.
+Check that the pipeline works on CPU in about a minute (the results are meaningless):
 
+```bash
+python -u MatSched/train_ppo.py --dmax 64 --head_dim 8 --num_layers 2 --no_mid_out --enable_kd \
+  --kd_start_iter 0 --dagger_episodes 4 --iters 2 --episodes_per_iter 8 --batch_size 8 --val_every 1 \
+  --val_path data/FJSP/TNNLS/data_train_vali/SD1/10x5 --cpu --no_bf16 --save_dir /tmp/matsched_smoke
+python -m pytest            # MatSched/tests
+```
 
+All entry points resolve data paths against the repository root, so they work from any directory.
 
-## Dependencies
+## Documentation
 
-The codebase mainly depends on `PyTorch` and a small set of scientific computing packages(`numpy`, `pandas`).
+* [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): state encoding, nested parameterisation, backbone, training objective, configuration switches.
+* [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md): which script trains which checkpoint, and how to evaluate.
+* [docs/ANALYSIS.md](docs/ANALYSIS.md): the A1–A3 and E2–E4 analyses, the checkpoints they need, and their outputs.
+* [baselines/README.md](baselines/README.md): running ReSched, PF-UNet and PGMPO.
 
-Or-tools is a non-essential component, only used for baseline calculations; optimal or near-optimal solution for most datasets and benchmarks are already provided.
+## Acknowledgements
 
+The scheduling environments, data pipeline and ReSched baseline come from
+[ReSched](https://openreview.net/forum?id=s5pWbwf2tk) (MIT licence, see `LICENSE`):
 
-- `torch == 2.3.1 (CUDA 12.1)`
-- `ortools == 9.11.4210`
-- `numpy`
-- `pandas`
-
-## References
-
-The implementation of this work refers to the following excellent work:
-- https://github.com/yd-kwon/POMO
-- https://github.com/zcaicaros/L2D
-- https://github.com/songwenas12/fjsp-drl/
-- https://github.com/wrqccc/FJSP-DRL
-- https://github.com/yd-kwon/MatNet
+```bibtex
+@inproceedings{xiaoresched,
+  title     = {RESCHED: Rethinking Flexible Job Shop Scheduling from a Transformer-based Architecture with Simplified States},
+  author    = {Xiao, Xiangjie and Cao, Zhiguang and Zhang, Cong and Song, Wen},
+  booktitle = {The Fourteenth International Conference on Learning Representations},
+  year      = {2026},
+  url       = {https://openreview.net/forum?id=s5pWbwf2tk}
+}
+```

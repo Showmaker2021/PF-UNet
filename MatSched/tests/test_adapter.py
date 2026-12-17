@@ -13,7 +13,7 @@ if str(MATSCHED_DIR) not in sys.path:
     sys.path.insert(0, str(MATSCHED_DIR))
 
 from adapter import build_inputs, to_env_action
-from configs.matsched_fjsp import ensure_ppo_on_path, load_fjsp_dataset_and_baseline, make_fjsp_env
+from configs.matsched_fjsp import ensure_resched_on_path, load_fjsp_dataset_and_baseline, make_fjsp_env
 
 
 def _run_random_episode(env, K: int = 2) -> None:
@@ -81,7 +81,7 @@ def test_adapter_sd1_and_uneven_jobs() -> None:
     print("  [PASS] SD1 10x5 random rollout via adapter")
 
     # 2. General FJSP with heterogeneous job lengths
-    ensure_ppo_on_path()
+    ensure_resched_on_path()
     from SchedulingEnvironment import FJSPEnv
 
     env2 = FJSPEnv(

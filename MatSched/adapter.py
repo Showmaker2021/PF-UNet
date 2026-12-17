@@ -23,7 +23,7 @@ def _gather_rows(x: torch.Tensor, row_idx: torch.Tensor) -> torch.Tensor:
 def build_inputs(env, K: int = 2, device: torch.device | str | None = None) -> Dict[str, object]:
     """Convert env.state into hierarchical tensors for MatSchedNet.
 
-    Verified against PPO/SchedulingEnvironment.py:
+    Verified against envs/SchedulingEnvironment.py:
       - env.state.duration: (B, N_rem, M), 0 means incompatible
       - env.state.o_AT: (B, N_rem), pruned available time (do NOT use available_time_o)
       - env.state.m_AT: (B, M)

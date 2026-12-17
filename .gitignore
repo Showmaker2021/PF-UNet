@@ -1,19 +1,26 @@
-# Python cache
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
 
-# Training runs & logs
+# Training outputs (checkpoints, logs) and analysis outputs
+MatSched/checkpoints/
+baselines/pgmpo/trained_network/
 result/
+/results/
+/figures/
+/results_backup/
+/figures_backup/
 
-# Mac OS files
+# OS / editors
 .DS_Store
-
-# External reference repos
-figures4papers/
-
-# IDE & checkpoint caches
 .idea/
 .vscode/
 *.swp
-MatSched/checkpoints/
+
+# External reference repos
+figures4papers/

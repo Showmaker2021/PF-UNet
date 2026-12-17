@@ -1,4 +1,13 @@
-"""Evaluation script for MatSched-Net (fixed levels, adaptive router, Pareto) and ReSched baseline (M0)."""
+"""Evaluate MatSched-Net at a fixed capacity level, or the ReSched baseline, on FJSP/JSSP/FFSP test sets.
+
+A level q in {1, 2, 3} (width dmax/4, dmax/2, dmax) is chosen before an episode and used for every
+decision of that episode. Decoding is greedy, or best-of-N sampling with ``--sample_times N``.
+
+    python MatSched/evaluate.py --ckpt MatSched/checkpoints/exp_v5/sd1_10x5/best.pt \
+        --level 1 --datasets data/FJSP/TNNLS/SD1/10x5 data/FJSP/TNNLS/BenchData/Brandimarte
+
+``evaluate_matsched`` is also the library entry point used by training and the analysis scripts.
+"""
 
 from __future__ import annotations
 
@@ -18,7 +27,7 @@ if str(MATSCHED_DIR) not in sys.path:
 from adapter import build_inputs, to_env_action
 from configs.matsched_fjsp import (
     REPO_ROOT,
-    ensure_ppo_on_path,
+    ensure_resched_on_path,
     load_fjsp_dataset_and_baseline,
     load_jssp_dataset_and_baseline,
     load_ffsp_dataset_and_baseline,
@@ -27,7 +36,6 @@ from configs.matsched_fjsp import (
     make_ffsp_env,
 )
 from model import MatSchedNet
-from router import act_adaptive
 
 
 @torch.no_grad()
@@ -37,18 +45,27 @@ def evaluate_matsched(
     dataset,
     baseline: Optional[np.ndarray],
     batch_size: int = 100,
-    level: Optional[int] = 3,
-    tau: Optional[Tuple[float, float]] = None,
+    level: int = 3,
     greedy: bool = True,
     sample_times: int = 1,
     K: int = 2,
-    metric: str = "norm_entropy",
     device: Optional[torch.device | str] = None,
     measure_flops: bool = False,
     width_override: Optional[int] = None,
     head_level: Optional[int] = None,
 ) -> Dict[str, object]:
-    """Evaluate MatSchedNet at fixed `level` or adaptive router (`tau != None`)."""
+    """Roll out `model` at a fixed capacity `level` on every instance of `dataset`.
+
+    Args:
+        dataset, baseline: as returned by the ``load_*_dataset_and_baseline`` helpers.
+        greedy / sample_times: greedy decoding, or best-of-`sample_times` sampling when > 1.
+        width_override / head_level: probing only (analysis A1): run the encoder at an arbitrary
+            prefix width and pick which level's policy head scores the actions.
+
+    Returns:
+        dict with mean ``makespan``, mean ``gap`` (% over `baseline`, None without one),
+        ``sec_per_inst``, ``level_frac`` and, if `measure_flops`, ``flops_per_inst``.
+    """
     if device is None:
         device = next(model.parameters()).device
     device = torch.device(device)
@@ -99,20 +116,13 @@ def evaluate_matsched(
 
             done = False
             while not done:
-                if tau is not None:
-                    action, lv_used = act_adaptive(
-                        model, env, tau=tau, greedy=use_greedy, K=K, metric=metric, device=device
-                    )
-                    for lv in (1, 2, 3):
-                        level_counts[lv] += int((lv_used == lv).sum().item())
-                else:
-                    inp = build_inputs(env, K=K, device=device)
-                    logp, _ = model(inp, level=level, width_override=width_override, head_level=head_level)
-                    p = logp.exp()
-                    pick = p.argmax(dim=-1) if use_greedy else torch.distributions.Categorical(probs=p).sample()
-                    M = inp["elig"].shape[2]
-                    action = to_env_action(pick // M, pick % M, inp["head_row"])
-                    level_counts[level] += bs
+                inp = build_inputs(env, K=K, device=device)
+                logp, _ = model(inp, level=level, width_override=width_override, head_level=head_level)
+                p = logp.exp()
+                pick = p.argmax(dim=-1) if use_greedy else torch.distributions.Categorical(probs=p).sample()
+                M = inp["elig"].shape[2]
+                action = to_env_action(pick // M, pick % M, inp["head_row"])
+                level_counts[level] += bs
 
                 state, _, done = env.step(action)
 
@@ -153,8 +163,8 @@ def evaluate_resched_baseline(
     device: Optional[torch.device | str] = None,
     measure_flops: bool = False,
 ) -> List[Dict[str, object]]:
-    """M0 helper: evaluate ReSched PPO checkpoint fairly without modifying PPO/."""
-    ensure_ppo_on_path()
+    """Evaluate a ReSched PPO checkpoint (greedy) with the same environment, data and timing as MatSched-Net."""
+    ensure_resched_on_path()
     from SchedulingEnvironment import FJSPEnv
     from SchedulingModel import Model as ReSchedModel, build_model_input
 
@@ -241,71 +251,67 @@ def evaluate_resched_baseline(
     return results
 
 
-if __name__ == "__main__":
-    p = argparse.ArgumentParser()
-    p.add_argument("--problem", choices=["fjsp", "jssp", "ffsp"], default="fjsp")
-    p.add_argument("--mode", choices=["resched_m0", "matsched", "pareto"], default="resched_m0")
-    p.add_argument("--ckpt", type=str, default="ckpt/PPO/SD1-10x05.pth")
-    p.add_argument("--datasets", nargs="+", default=["data/FJSP/TNNLS/SD1/10x5", "data/FJSP/TNNLS/SD1/15x10"])
-    p.add_argument("--batch_size", type=int, default=100)
-    p.add_argument("--level", type=int, default=3)
-    p.add_argument("--sample_times", type=int, default=1, help="Number of stochastic samples per instance (best-of-N)")
-    p.add_argument("--router_metric", choices=["norm_entropy", "margin", "top1"], default="norm_entropy")
-    p.add_argument("--flops", action="store_true")
-    args = p.parse_args()
+def _load_matsched(ckpt_path: str, device: torch.device) -> Tuple[MatSchedNet, dict]:
+    ckpt = torch.load(ckpt_path, map_location="cpu")
+    cfg_m = dict(ckpt["cfg"]["model"])
+    model = MatSchedNet(**cfg_m).to(device)
+    model.load_state_dict(ckpt["model"])
+    model.eval()
+    return model, cfg_m
 
-    if args.mode == "resched_m0":
-        rows = evaluate_resched_baseline(args.ckpt, args.datasets, batch_size=args.batch_size, measure_flops=args.flops)
+
+def main() -> None:
+    p = argparse.ArgumentParser(
+        description="Evaluate MatSched-Net at a fixed level (default) or the ReSched baseline.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("--mode", choices=["matsched", "resched", "resched_m0"], default="matsched",
+                   help="resched_m0 is an alias of resched")
+    p.add_argument("--problem", choices=["fjsp", "jssp", "ffsp"], default="fjsp")
+    p.add_argument("--ckpt", type=str, default=None,
+                   help="MatSched-Net best.pt; for --mode resched defaults to ckpt/PPO/SD1-10x05.pth")
+    p.add_argument("--datasets", nargs="+", default=["data/FJSP/TNNLS/SD1/10x5"])
+    p.add_argument("--level", type=int, choices=[1, 2, 3], default=3, help="Capacity level q (width dmax/4, dmax/2, dmax)")
+    p.add_argument("--sample_times", type=int, default=1, help="1 = greedy; N > 1 = best of N samples")
+    p.add_argument("--batch_size", type=int, default=100)
+    p.add_argument("--flops", action="store_true", help="Also count FLOPs per instance")
+    p.add_argument("--cpu", action="store_true")
+    args = p.parse_args()
+    device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
+
+    if args.mode in ("resched", "resched_m0"):
+        if args.problem != "fjsp":
+            p.error("--mode resched only supports --problem fjsp")
+        ckpt = args.ckpt or "ckpt/PPO/SD1-10x05.pth"
+        rows = evaluate_resched_baseline(ckpt, args.datasets, batch_size=args.batch_size, device=device, measure_flops=args.flops)
         for r in rows:
             gap_s = f"{r['gap']:.3f}%" if r["gap"] is not None else "N/A"
             fl_s = f"{r['flops_per_inst']/1e6:.2f}M" if r["flops_per_inst"] is not None else "N/A"
-            print(
-                f"{r['dataset']} | mk={r['makespan']:.3f} | gap={gap_s} | "
-                f"ms/inst={r['sec_per_inst']*1000:.3f} | FLOPs/inst={fl_s}"
-            )
-    else:
-        ckpt = torch.load(args.ckpt, map_location="cpu")
-        cfg_m = ckpt["cfg"]["model"]
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        model = MatSchedNet(**cfg_m).to(device)
-        model.load_state_dict(ckpt["model"])
-        if args.problem == "jssp":
-            env = make_jssp_env()
-        elif args.problem == "ffsp":
-            env = make_ffsp_env()
-        else:
-            env = make_fjsp_env()
+            print(f"{r['dataset']} | mk={r['makespan']:.3f} | gap={gap_s} | ms/inst={r['sec_per_inst']*1000:.3f} | FLOPs/inst={fl_s}")
+        return
 
-        for dpath in args.datasets:
-            if args.problem == "jssp":
-                ds, bl = load_jssp_dataset_and_baseline(dpath)
-            elif args.problem == "ffsp":
-                ds, bl = load_ffsp_dataset_and_baseline(dpath, instance_num=1000)
-            else:
-                ds, bl = load_fjsp_dataset_and_baseline(dpath)
-            if args.mode == "matsched":
-                r = evaluate_matsched(
-                    model,
-                    env,
-                    ds,
-                    bl,
-                    batch_size=args.batch_size,
-                    level=args.level,
-                    sample_times=args.sample_times,
-                    device=device,
-                    measure_flops=args.flops,
-                )
-                gap_s = f"{r['gap']:.3f}%" if r["gap"] is not None else "N/A"
-                tag = f"S{args.sample_times}" if args.sample_times > 1 else "Greedy"
-                print(f"{dpath} [L{args.level}|{tag}] | mk={r['makespan']:.3f} | gap={gap_s} | ms/inst={r['sec_per_inst']*1000:.3f}")
-            else:
-                grid = (
-                    [(0.15, 0.25), (0.30, 0.40), (0.45, 0.55), (0.60, 0.70), (0.75, 0.85)]
-                    if args.router_metric == "norm_entropy"
-                    else [(0.02, 0.05), (0.05, 0.10), (0.08, 0.15), (0.12, 0.25), (0.20, 0.35)]
-                )
-                for t1, t2 in grid:
-                    r = evaluate_matsched(
-                        model, env, ds, bl, batch_size=args.batch_size, tau=(t1, t2), metric=args.router_metric, device=device
-                    )
-                    print(f"{dpath} [{args.router_metric}] tau=({t1},{t2}) | gap={r['gap']:.3f}% | ms/inst={r['sec_per_inst']*1000:.3f} | lv={r['level_frac']}")
+    if args.ckpt is None:
+        p.error("--ckpt is required for --mode matsched")
+    model, cfg_m = _load_matsched(args.ckpt, device)
+    K = int(cfg_m.get("K", 2))
+    env = {"jssp": make_jssp_env, "ffsp": make_ffsp_env}.get(args.problem, make_fjsp_env)()
+
+    for dpath in args.datasets:
+        if args.problem == "jssp":
+            ds, bl = load_jssp_dataset_and_baseline(dpath)
+        elif args.problem == "ffsp":
+            ds, bl = load_ffsp_dataset_and_baseline(dpath, instance_num=1000)
+        else:
+            ds, bl = load_fjsp_dataset_and_baseline(dpath)
+        r = evaluate_matsched(
+            model, env, ds, bl,
+            batch_size=args.batch_size, level=args.level, sample_times=args.sample_times,
+            K=K, device=device, measure_flops=args.flops,
+        )
+        gap_s = f"{r['gap']:.3f}%" if r["gap"] is not None else "N/A"
+        tag = f"S{args.sample_times}" if args.sample_times > 1 else "Greedy"
+        print(f"{dpath} [L{args.level}|{tag}] | mk={r['makespan']:.3f} | gap={gap_s} | ms/inst={r['sec_per_inst']*1000:.3f}")
+
+
+if __name__ == "__main__":
+    main()

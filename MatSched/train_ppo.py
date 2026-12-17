@@ -1,4 +1,10 @@
-"""PPO training for MatSched-Net pi3 + optional KL/PG distillation & DAgger for pi1/pi2."""
+"""Train MatSched-Net.
+
+The widest policy pi3 is trained with PPO (or REINFORCE). With ``--enable_kd`` the nested narrower
+policies pi1/pi2 are distilled from pi3 on (a) pi3-visited states and (b) the B_mix buffer collected
+by a mixed-capacity rollout (``mixed_rollout.py``). Run ``python MatSched/train_ppo.py --help`` for
+all options, and see docs/EXPERIMENTS.md for the exact commands behind each experiment.
+"""
 
 from __future__ import annotations
 
@@ -27,9 +33,9 @@ from configs.matsched_fjsp import (
     make_ffsp_env,
 )
 from evaluate import evaluate_matsched
+from mixed_rollout import act_mixed_from_inputs
 from model import MatSchedNet
 from rollout import iter_minibatches, rollout_episodes, sample_level_policy
-from router import act_adaptive_from_inputs
 
 
 def masked_kl_div(teacher_logp: torch.Tensor, student_logp: torch.Tensor, elig_flat: torch.Tensor) -> torch.Tensor:
@@ -333,15 +339,15 @@ def train(args: argparse.Namespace) -> None:
                         meter[k] += stats[k]
                     meter["n"] += 1
 
-        # (2) Optional DAgger rollout from router -> gentle KD anchored by dagger_weight
+        # (2) Optional B_mix (DAgger) rollout with the mixed-capacity policy -> KD on student-visited states
         dagger_kl = 0.0
         if kd_active and cfg["kd"]["dagger_episodes"] > 0:
             lo, hi = cfg["kd"]["tau_range"]
             tau = (random.uniform(lo, hi), random.uniform(lo, hi))
             metric = cfg["kd"]["router_metric"]
 
-            def router_policy(inp_gpu):
-                act, logp, _ = act_adaptive_from_inputs(model, inp_gpu, tau=tau, greedy=False, metric=metric)
+            def mixed_policy(inp_gpu):
+                act, logp, _ = act_mixed_from_inputs(model, inp_gpu, tau=tau, greedy=False, metric=metric)
                 return act, logp, None
 
             buf_dag, _ = rollout_episodes(
@@ -349,7 +355,7 @@ def train(args: argparse.Namespace) -> None:
                 env=env,
                 num_episodes=cfg["kd"]["dagger_episodes"],
                 batch_size=cfg["ppo"]["rollout_batch_size"],
-                policy_fn=router_policy,
+                policy_fn=mixed_policy,
                 K=cfg["model"]["K"],
                 device=device,
                 use_bf16=cfg["ppo"]["use_bf16"],
@@ -442,52 +448,66 @@ def train(args: argparse.Namespace) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser()
-    p.add_argument("--problem", choices=["fjsp", "jssp", "ffsp"], default="fjsp")
-    p.add_argument("--dataset", choices=["SD1", "SD2"], default="SD1")
-    p.add_argument("--algo", choices=["ppo", "reinforce"], default="ppo")
-    p.add_argument("--gamma", type=float, default=None)
-    p.add_argument("--num_jobs", type=int, default=10)
-    p.add_argument("--num_machines", type=int, default=5)
-    p.add_argument("--K", type=int, default=2)
-    p.add_argument("--dmax", type=int, default=128)
-    p.add_argument("--head_dim", type=int, default=16)
-    p.add_argument("--num_layers", type=int, default=3)
-    p.add_argument("--ff_mult", type=int, default=2)
-    p.add_argument("--iters", type=int, default=200)
-    p.add_argument("--episodes_per_iter", type=int, default=32)
-    p.add_argument("--batch_size", type=int, default=32)
-    p.add_argument("--minibatch_size", type=int, default=1024)
-    p.add_argument("--lr", type=float, default=6e-4)
-    p.add_argument("--lr_min", type=float, default=1e-4)
-    p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--cpu", action="store_true")
-    p.add_argument("--no_bf16", action="store_true")
-    p.add_argument("--enable_kd", action="store_true")
-    p.add_argument("--kd_mode", choices=["kl", "pg", "both"], default="kl")
-    p.add_argument("--beta1", type=float, default=0.015)
-    p.add_argument("--beta2", type=float, default=0.02)
-    p.add_argument("--kd_start_iter", type=int, default=100)
-    p.add_argument("--dagger_weight", type=float, default=0.10)
-    p.add_argument("--dagger_episodes", type=int, default=8)
-    p.add_argument("--router_metric", choices=["norm_entropy", "margin", "top1"], default="norm_entropy")
-    p.add_argument("--no_m2o", action="store_true")
-    p.add_argument("--no_mid_out", action="store_true")
-    p.add_argument("--no_cc", action="store_true")
-    p.add_argument("--use_pair_ffn", action="store_true")
-    p.add_argument("--use_out_ffn", action="store_true")
-    p.add_argument("--shared_head", action="store_true")
-    p.add_argument("--slimmable_concat", action="store_true", help="Standard slimmable concat fusion instead of NTriLinear")
-    p.add_argument("--slimmable_rl", action="store_true", help="Train all 3 widths directly with RL (no KD)")
-    p.add_argument("--fixed_width", type=int, default=None)
-    p.add_argument("--init_ckpt", type=str, default=None)
-    p.add_argument("--val_path", type=str, default=None)
-    p.add_argument("--val_batch_size", type=int, default=100)
-    p.add_argument("--val_every", type=int, default=25)
-    p.add_argument("--log_every", type=int, default=5)
-    p.add_argument("--save_dir", type=str, default="MatSched/checkpoints/run")
-    return p.parse_args()
+    p = argparse.ArgumentParser(
+        description="Train MatSched-Net: PPO/REINFORCE on the widest policy pi3, plus optional prefix "
+        "distillation (KD) into the nested pi1/pi2 and a B_mix (DAgger) buffer.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
 
+    g = p.add_argument_group("problem")
+    g.add_argument("--problem", choices=["fjsp", "jssp", "ffsp"], default="fjsp")
+    g.add_argument("--dataset", choices=["SD1", "SD2"], default="SD1", help="FJSP instance generator")
+    g.add_argument("--num_jobs", type=int, default=10)
+    g.add_argument("--num_machines", type=int, default=5)
+
+    g = p.add_argument_group("model (saved in the checkpoint's cfg)")
+    g.add_argument("--dmax", type=int, default=128, help="Width of pi3; pi1/pi2 use dmax/4 and dmax/2")
+    g.add_argument("--head_dim", type=int, default=16, help="Attention head size (heads per level = width/head_dim)")
+    g.add_argument("--num_layers", type=int, default=3)
+    g.add_argument("--ff_mult", type=int, default=2)
+    g.add_argument("--K", type=int, default=2, help="Next operations per job encoded in the state")
+    g.add_argument("--no_m2o", action="store_true", help="Ablation: drop machine-to-operation attention")
+    g.add_argument("--no_mid_out", action="store_true", help="Core-only encoder (used by all exp_v5 runs)")
+    g.add_argument("--no_cc", action="store_true", help="Ablation: drop core-context co-attention")
+    g.add_argument("--use_pair_ffn", action="store_true")
+    g.add_argument("--use_out_ffn", action="store_true")
+    g.add_argument("--shared_head", action="store_true", help="Ablation: one policy head shared by all levels")
+    g.add_argument("--slimmable_concat", action="store_true", help="Control: slimmable concat fusion instead of NTriLinear")
+    g.add_argument("--fixed_width", type=int, default=None, help="Train a single standalone width (no nesting)")
+
+    g = p.add_argument_group("RL optimisation")
+    g.add_argument("--algo", choices=["ppo", "reinforce"], default="ppo")
+    g.add_argument("--gamma", type=float, default=None, help="Discount; default 1.0 (PPO) / problem default (REINFORCE)")
+    g.add_argument("--iters", type=int, default=200)
+    g.add_argument("--episodes_per_iter", type=int, default=32)
+    g.add_argument("--batch_size", type=int, default=32, help="Rollout batch size")
+    g.add_argument("--minibatch_size", type=int, default=1024)
+    g.add_argument("--lr", type=float, default=6e-4)
+    g.add_argument("--lr_min", type=float, default=1e-4, help="Cosine schedule floor")
+    g.add_argument("--slimmable_rl", action="store_true", help="Control: train all 3 widths directly with RL (no KD)")
+
+    g = p.add_argument_group("distillation (KD) and B_mix")
+    g.add_argument("--enable_kd", action="store_true", help="Distil pi3 into pi1/pi2 on pi3-visited states")
+    g.add_argument("--kd_mode", choices=["kl", "pg", "both"], default="kl")
+    g.add_argument("--beta1", type=float, default=0.015, help="KD weight for pi1")
+    g.add_argument("--beta2", type=float, default=0.02, help="KD weight for pi2")
+    g.add_argument("--kd_start_iter", type=int, default=100)
+    g.add_argument("--dagger_weight", type=float, default=0.10, help="alpha_dag: KD weight on the B_mix buffer (0 disables its loss)")
+    g.add_argument("--dagger_episodes", type=int, default=8, help="B_mix episodes rolled out per iteration")
+    g.add_argument("--router_metric", choices=["norm_entropy", "margin", "top1"], default="norm_entropy",
+                   help="Confidence metric of the B_mix mixed-capacity rollout (name kept for checkpoint compatibility)")
+
+    g = p.add_argument_group("run")
+    g.add_argument("--seed", type=int, default=42)
+    g.add_argument("--cpu", action="store_true")
+    g.add_argument("--no_bf16", action="store_true")
+    g.add_argument("--init_ckpt", type=str, default=None, help="Warm-start weights from this checkpoint")
+    g.add_argument("--val_path", type=str, default=None, help="Validation set (use data_train_vali/... to keep test sets unseen)")
+    g.add_argument("--val_batch_size", type=int, default=100)
+    g.add_argument("--val_every", type=int, default=25)
+    g.add_argument("--log_every", type=int, default=5)
+    g.add_argument("--save_dir", type=str, default="MatSched/checkpoints/run", help="Writes best.pt, last.pt and the training log")
+    return p.parse_args()
 
 if __name__ == "__main__":
     train(parse_args())

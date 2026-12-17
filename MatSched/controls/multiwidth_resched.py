@@ -21,7 +21,7 @@ if str(MATSCHED_DIR) not in sys.path:
 
 from configs.matsched_fjsp import (
     DEFAULT_CONFIG,
-    ensure_ppo_on_path,
+    ensure_resched_on_path,
     load_fjsp_dataset_and_baseline,
     make_fjsp_env,
 )
@@ -29,7 +29,7 @@ from nested import NLinear, NRMSNorm
 from rollout import compute_gae
 from train_ppo import _ppo_pg_loss, masked_entropy, masked_kl_div, set_seed
 
-ensure_ppo_on_path()
+ensure_resched_on_path()
 from SchedulingModel import (  # noqa: E402
     build_model_input,
     multi_head_attention,

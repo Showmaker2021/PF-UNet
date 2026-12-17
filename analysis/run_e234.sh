@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."  # run from the repository root
 
 # Entry script for Mechanistic Analyses E3, E2, and E4.
 # Usage:
