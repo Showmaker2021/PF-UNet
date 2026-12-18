@@ -19,9 +19,9 @@ All paths are under `MatSched/checkpoints/exp_v5/` and are the scripts' defaults
 | Checkpoint | Role | Used by |
 | :--- | :--- | :--- |
 | `sd1_10x5` | Nested model (π¹/π² students, π³ teacher) | all analyses |
-| `abl_standalone_d16_10x5` | Independently trained width-16 policy (dashed lines) | A2/A3, E3A, E2 |
-| `abl_pure_l3_10x5` | Width-64 model trained without KD (teacher of the controls) | E3A control arm, E2 |
-| `ctrl_conv_kd_d16_10x5` | Separate-student KD | E2 |
+| `abl_standalone_d16_10x5` | Independently trained width-16 policy (dashed lines); Table 4 "Independent d=16" | A2/A3, E3A, E2, own-teacher |
+| `abl_pure_l3_10x5` | Width-64 model trained without KD; Table 4 "Independent RL d=64", teacher of the KD control | E3A control arm, E2, own-teacher |
+| `ctrl_conv_kd_d16_10x5` | Separate-student KD (`MatSched/controls/conventional_kd.py`, teacher `abl_pure_l3_10x5`) | E2, own-teacher |
 | `ctrl_no_bmix_10x5` | Same as nested but `--dagger_weight 0` | E4 |
 | `ctrl_slimmable_10x5` | Slimmable network | A1 (optional line) |
 
@@ -52,16 +52,48 @@ A2/A3 rollout automatically when the saved records lack a column the current cod
 * **E2**: agreement on identical π³-visited states for nested, separate-student KD and
   independent students, with paired per-instance bootstrap CIs on confident states.
 * **E4**: state-distribution drift (KL on teacher vs. student states) with and without B_mix.
+* **Own-teacher pairs** (`--mode own_teacher`, the Fig. 3 comparison): every width-16 student is
+  measured against the model it learned from, on that teacher's own greedy states:
+
+  | Arm | Student | Teacher (drives the episode) | Distilled? | Shares weights? |
+  | :--- | :--- | :--- | :---: | :---: |
+  | Nested | nested π¹ | nested π³ | yes | yes |
+  | SeparateKD | `ctrl_conv_kd_d16_10x5` | `abl_pure_l3_10x5` | yes | no |
+  | Independent | `abl_standalone_d16_10x5` | `abl_pure_l3_10x5` | no | no |
+
+  SeparateKD vs Nested isolates weight sharing; Independent vs SeparateKD isolates distillation.
+  The Independent student never had a teacher, so its "teacher" is the width-64 model trained the
+  same way, a same-regime reference. One run gives all four panels: (i) agreement by teacher
+  confidence, (ii) overall agreement, (iii) % of disagreements that worsen the final makespan when
+  the teacher finishes the episode, (iv) % of disagreements equal to the teacher's 2nd choice.
+  Branched disagreements are drawn **uniformly** (`--own_sampling uniform`, default), so (iii) is a
+  representative rate; the stratified E3A design would weight each arm's confidence bins
+  differently. Arms see different states (different teachers), so arm differences are paired per
+  **instance** (`own_teacher_paired_diffs.csv`), not per step. Student and teacher greedy gaps are
+  recomputed in the same run.
 
 ```bash
 bash analysis/run_e234.sh             # trains ctrl_no_bmix_10x5 if missing, then E3 + E2 + E4
 bash analysis/run_e234.sh eval_only   # skip that training step
 bash analysis/run_e234.sh e3a_indep   # only add the independent width-16 student to E3A and replot
+bash analysis/run_e234.sh own_teacher # own-teacher pairs (Fig. 3); writes results/own_teacher_*.csv
+python -u analysis/run_e234.py --mode own_teacher --max_instances 5   # quick check on 5 instances/set
 python -u analysis/run_e234.py --mode e3   # or e2, e4, all
 ```
 
 `e3a_indep` merges its rows into an existing `results/e3a_sampled_costs.csv`, so run `--mode e3`
-once before using it.
+once before using it. `own_teacher` is standalone (not part of `all`) and keeps the other README
+sections from the CSVs already in `results/`.
+
+### Reading the own-teacher result
+
+| Outcome (agreement, worsens, 2nd choice) | Meaning | Claim |
+| :--- | :--- | :--- |
+| Nested > SeparateKD > Independent | Weight sharing adds something beyond distillation | Keep "nesting helps"; add the KD arm to Fig. 3 |
+| Nested ≈ SeparateKD > Independent | The behaviour comes from distillation | Nesting's Table 4 gain needs another explanation, e.g. the nested teacher is trained together with its students and stays imitable at width 16 |
+| SeparateKD > Nested | The analysis does not support nesting | Present the analysis as "why distillation helps"; rest the nesting claim on Table 4 |
+
+Judge "≈" by the paired CIs in `own_teacher_paired_diffs.csv` (pooled `All` rows and per dataset).
 
 ## Outputs used for the paper figure
 
