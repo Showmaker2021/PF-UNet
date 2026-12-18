@@ -889,6 +889,26 @@ def _paired_inst_diff(da: pd.DataFrame, db: pd.DataFrame, col: str, seed: int) -
     return m, lo, hi, len(common)
 
 
+def _part_paths(parts_dir: Path, arm: str, ds_name: str) -> Dict[str, Path]:
+    stem = f"{arm}__{ds_name.replace(' ', '_')}"
+    return {k: parts_dir / f"{stem}.{k}" for k in ("costs.csv", "steps.csv", "gap.json", "done.json")}
+
+
+def _write_atomic(path: Path, write_fn) -> None:
+    """Write to a temp file, then rename, so a crash never leaves a half-written part."""
+    tmp = path.with_name(path.name + ".tmp")
+    write_fn(tmp)
+    tmp.replace(path)
+
+
+def _read_part_csv(path: Path) -> pd.DataFrame:
+    try:
+        # round_trip parser: pandas' default fast parser can be off by one ulp even with 17 digits
+        return pd.read_csv(path, float_precision="round_trip")
+    except pd.errors.EmptyDataError:  # arm with no disagreements on this dataset
+        return pd.DataFrame()
+
+
 def run_own_teacher(
     nested_mod: MatSchedNet,
     K: int,
@@ -901,8 +921,17 @@ def run_own_teacher(
     samples: int,
     seed: int,
     sampling: str = "uniform",
+    parts_dir: Optional[Path] = None,
+    settings: Optional[dict] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Run the three own-teacher arms. Returns (branched costs, every teacher step, student/teacher gaps)."""
+    """Run the three own-teacher arms. Returns (branched costs, every teacher step, student/teacher gaps).
+
+    With `parts_dir`, each (arm, dataset) piece is saved as soon as it finishes and skipped on a
+    rerun, so a crash (e.g. out of memory) loses at most the piece in progress. A piece is reused
+    only if it was made with the same `settings`; otherwise the run stops instead of mixing them.
+    """
+    import json
+
     missing = [str(x) for x in (pure_p, sepkd_p, indep_p) if not x.exists()]
     if missing:
         raise FileNotFoundError("own_teacher needs these checkpoints: " + ", ".join(missing))
@@ -918,21 +947,54 @@ def run_own_teacher(
         ("SeparateKD", pure_mod, 3, sepkd_mod, 3, "sepkd16"),
         ("Independent", pure_mod, 3, indep_mod, 3, "indep16"),
     ]
-    cost_parts, step_log, gap_rows = [], [], []
+    if parts_dir is not None:
+        parts_dir.mkdir(parents=True, exist_ok=True)
+    settings = dict(settings or {})
+
+    cost_parts, step_parts, gap_rows = [], [], []
     for arm, t_mod, t_lv, s_mod, s_lv, tag in specs:
-        # Same seed for every arm: identical sampling procedure, only the models differ
-        cost_parts.append(run_e3a_for_arm(arm, t_mod, t_lv, s_mod, s_lv, tag, K, env, loaded_datasets, device,
-                                          samples, seed, sampling=sampling, step_log=step_log))
         for ds_name, (ds, bl) in loaded_datasets.items():
+            paths = _part_paths(parts_dir, arm, ds_name) if parts_dir is not None else None
+            if paths is not None and paths["done.json"].exists():
+                saved = json.loads(paths["done.json"].read_text(encoding="utf-8"))
+                if saved != settings:
+                    diff = {k: (saved.get(k), settings.get(k)) for k in set(saved) | set(settings)
+                            if saved.get(k) != settings.get(k)}
+                    raise RuntimeError(
+                        f"[OWN] saved part {arm}/{ds_name} was made with different settings "
+                        f"(saved, now): {diff}. Rerun with --own_fresh to discard saved parts.")
+                cost_parts.append(_read_part_csv(paths["costs.csv"]))
+                step_parts.append(_read_part_csv(paths["steps.csv"]))
+                gap_rows.append(json.loads(paths["gap.json"].read_text(encoding="utf-8")))
+                print(f"[OWN] reuse saved {arm} / {ds_name}")
+                continue
+
+            # Same seed for every arm and dataset: identical sampling procedure, only the models differ
+            log: list = []
+            df_c = run_e3a_for_arm(arm, t_mod, t_lv, s_mod, s_lv, tag, K, env, {ds_name: (ds, bl)}, device,
+                                   samples, seed, sampling=sampling, step_log=log)
+            df_s = pd.DataFrame(log)
             g_s = evaluate_matsched(s_mod, env, ds, bl, batch_size=100, level=s_lv, greedy=True, K=K, device=device)["gap"]
             g_t = evaluate_matsched(t_mod, env, ds, bl, batch_size=100, level=t_lv, greedy=True, K=K, device=device)["gap"]
-            gap_rows.append({"arm": arm, "dataset": ds_name, "student_gap": g_s, "teacher_gap": g_t})
-        print(f"[OWN] finished arm {arm}")
+            gap = {"arm": arm, "dataset": ds_name, "student_gap": g_s, "teacher_gap": g_t}
 
-    df_cost = pd.concat(cost_parts, ignore_index=True)
+            if paths is not None:
+                # %.17g round-trips float64 exactly, so a resumed run equals an uninterrupted one
+                _write_atomic(paths["costs.csv"], lambda f: df_c.to_csv(f, index=False, float_format="%.17g"))
+                _write_atomic(paths["steps.csv"], lambda f: df_s.to_csv(f, index=False, float_format="%.17g"))
+                _write_atomic(paths["gap.json"], lambda f: f.write_text(json.dumps(gap), encoding="utf-8"))
+                # Written last: a part counts as finished only once this marker exists
+                _write_atomic(paths["done.json"], lambda f: f.write_text(json.dumps(settings), encoding="utf-8"))
+            cost_parts.append(df_c)
+            step_parts.append(df_s)
+            gap_rows.append(gap)
+            print(f"[OWN] saved {arm} / {ds_name}")
+
+    df_cost = pd.concat([c for c in cost_parts if len(c)], ignore_index=True)
     df_cost["worsens"] = (df_cost["delta_student_pct"] > 1e-9).astype(int)
     df_cost["improves"] = (df_cost["delta_student_pct"] < -1e-9).astype(int)
-    return df_cost, pd.DataFrame(step_log), pd.DataFrame(gap_rows)
+    df_steps = pd.concat([x for x in step_parts if len(x)], ignore_index=True)
+    return df_cost, df_steps, pd.DataFrame(gap_rows)
 
 
 def summarize_own_teacher(df_cost: pd.DataFrame, df_steps: pd.DataFrame, df_gap: pd.DataFrame,
@@ -1279,6 +1341,8 @@ def main() -> None:
                    help="own_teacher: disagreement steps branched per instance")
     p.add_argument("--own_sampling", choices=["uniform", "stratified"], default="uniform",
                    help="own_teacher: how branched disagreement steps are drawn (uniform = representative rates)")
+    p.add_argument("--own_fresh", action="store_true",
+                   help="own_teacher: delete results/own_teacher_parts/ and start over (default: resume)")
     p.add_argument("--max_instances", type=int, default=0,
                    help="Use only the first N instances of each dataset (0 = all); for quick checks")
     args = p.parse_args()
@@ -1305,9 +1369,20 @@ def main() -> None:
 
     # --- Own-teacher pairs (Fig. 3); standalone mode, keeps the other README sections ---
     if args.mode == "own_teacher":
+        parts_dir = res_dir / "own_teacher_parts"
+        if args.own_fresh and parts_dir.exists():
+            import shutil
+            shutil.rmtree(parts_dir)
+        own_settings = {
+            "nested_ckpt": args.nested_ckpt, "pure_l3_ckpt": args.pure_l3_ckpt,
+            "sep_kd_ckpt": args.sep_kd_ckpt, "indep_ckpt": args.indep_ckpt,
+            "own_samples": args.own_samples, "own_sampling": args.own_sampling,
+            "seed": args.seed, "max_instances": args.max_instances,
+        }
         df_cost, df_steps, df_gap = run_own_teacher(
             nested_mod, K, pure_p, sepkd_p, indep_p, env, loaded_datasets, device,
-            args.own_samples, args.seed, sampling=args.own_sampling)
+            args.own_samples, args.seed, sampling=args.own_sampling,
+            parts_dir=parts_dir, settings=own_settings)
         df_sum, df_bins, df_pairs = summarize_own_teacher(df_cost, df_steps, df_gap, args.seed)
         df_cost.to_csv(res_dir / "own_teacher_costs.csv", index=False)
         df_steps.to_csv(res_dir / "own_teacher_steps.csv", index=False)
