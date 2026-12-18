@@ -6,9 +6,15 @@ set -euo pipefail
 #   bash analysis/run_e234.sh            # Train E4 no-B_mix control (if missing), then run E3 + E2 + E4
 #   bash analysis/run_e234.sh eval_only  # Run E3 + E2 immediately without training E4
 #   bash analysis/run_e234.sh e3a_indep  # Only add the independent d=16 student to E3A (vs nested pi3) and replot
+#   bash analysis/run_e234.sh own_teacher  # Fig. 3: each 16-wide student vs its own teacher (needs
+#                                          # abl_pure_l3_10x5, ctrl_conv_kd_d16_10x5, abl_standalone_d16_10x5)
 
 MODE="${1:-full}"
 
+if [ "$MODE" = "own_teacher" ]; then
+  python -u analysis/run_e234.py --mode own_teacher
+  exit 0
+fi
 if [ "$MODE" = "e3a_indep" ]; then
   python -u analysis/run_e234.py --mode e3a_indep
   exit 0

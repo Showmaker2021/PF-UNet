@@ -111,6 +111,23 @@ def iter_single_instances(dataset):
             gid += 1
 
 
+def _truncate_dataset(loaded: tuple, n: int) -> tuple:
+    """Keep the first `n` instances of a (dataset, baseline) pair from load_fjsp_dataset_and_baseline."""
+    ds, bl = loaded
+    out = [[] for _ in ds]
+    left = n
+    for grp in zip(*ds):
+        if left <= 0:
+            break
+        take = min(int(grp[0]), left)
+        out[0].append(take)
+        for k in range(1, len(ds)):
+            out[k].append(grp[k][:take])
+        left -= take
+    bl_t = None if bl is None else np.asarray(bl)[:n]
+    return tuple(out), bl_t
+
+
 def conf_bin_label(p_top1: float) -> str:
     for idx in range(len(CONF_LABELS)):
         if CONF_BINS[idx] <= p_top1 < CONF_BINS[idx + 1]:
@@ -226,6 +243,27 @@ def bootstrap_instance_ci(
     return point, float(np.percentile(boots, 2.5)), float(np.percentile(boots, 97.5))
 
 
+def _stratified_pick(candidates: list, n_pick: int, rng) -> list:
+    """Round-robin over confidence bins so every bin present in this episode is represented."""
+    by_bin: Dict[str, list] = {}
+    for cand in candidates:
+        by_bin.setdefault(cand[1], []).append(cand)
+    for b_list in by_bin.values():
+        rng.shuffle(b_list)
+    picked: list = []
+    while len(picked) < n_pick:
+        added = False
+        for blbl in CONF_LABELS:
+            if blbl in by_bin and by_bin[blbl]:
+                picked.append(by_bin[blbl].pop())
+                added = True
+                if len(picked) >= n_pick:
+                    break
+        if not added:
+            break
+    return picked
+
+
 # ==============================================================================
 # E3: Counterfactual Disagreement Cost (3A Sampled + 3B Exact Decomposition)
 # ==============================================================================
@@ -243,8 +281,20 @@ def run_e3a_for_arm(
     device: torch.device,
     samples_per_inst: int = 5,
     seed: int = 42,
+    sampling: str = "stratified",
+    step_log: Optional[list] = None,
 ) -> pd.DataFrame:
-    """Run E3A stratified counterfactual branching along teacher's greedy trajectory."""
+    """Run E3A counterfactual branching along the teacher's greedy trajectory.
+
+    sampling: "stratified" spreads the `samples_per_inst` branched steps across pi_teacher confidence
+        bins (the original E3A design); "uniform" draws them uniformly from all disagreement steps, so
+        rates such as "% of disagreements that worsen the makespan" are representative of the arm.
+    step_log: if a list is given, one dict per teacher step is appended (agreement, confidence,
+        whether the student's action is the teacher's 2nd choice), for agreement statistics on
+        exactly the states the costs are measured on.
+    """
+    if sampling not in ("stratified", "uniform"):
+        raise ValueError(f"sampling must be 'stratified' or 'uniform', got {sampling!r}")
     rng = np.random.default_rng(seed)
     rows = []
 
@@ -274,13 +324,30 @@ def run_e3a_for_arm(
                 ps = torch.where(elig_flat, lp_s[0].float().exp(), torch.tensor(-1.0, device=device))
                 a_stu = int(ps.argmax().item())
 
-                if a_stu != a_tea and len(valid_idx) >= 2:
+                a_2nd = -1
+                if len(valid_idx) >= 2:
                     pt_wo_top = pt_masked.clone()
                     pt_wo_top[a_tea] = -2.0
                     a_2nd = int(pt_wo_top.argmax().item())
+                if a_stu != a_tea and len(valid_idx) >= 2:
                     other_valid = [int(v.item()) for v in valid_idx if int(v.item()) != a_tea]
                     a_rand = int(rng.choice(other_valid))
                     candidates.append((t, conf_bin_label(p_top1), p_top1, a_tea, a_stu, a_2nd, a_rand))
+                if step_log is not None:
+                    step_log.append(
+                        {
+                            "arm": arm_name,
+                            "student": student_tag,
+                            "dataset": ds_name,
+                            "instance_id": gid,
+                            "t": t,
+                            "n_feasible": int(len(valid_idx)),
+                            "teacher_top1": p_top1,
+                            "conf_bin": conf_bin_label(p_top1),
+                            "agree": int(a_stu == a_tea),
+                            "student_is_second": int(a_stu == a_2nd),
+                        }
+                    )
 
                 tea_actions.append(a_tea)
                 M = inp["elig"].shape[2]
@@ -292,24 +359,11 @@ def run_e3a_for_arm(
             if not candidates:
                 continue
 
-            # Stratified sample across confidence bins (up to `samples_per_inst`)
-            by_bin: Dict[str, list] = {}
-            for cand in candidates:
-                by_bin.setdefault(cand[1], []).append(cand)
-            for b_list in by_bin.values():
-                rng.shuffle(b_list)
-
-            picked = []
-            while len(picked) < min(samples_per_inst, len(candidates)):
-                added = False
-                for blbl in CONF_LABELS:
-                    if blbl in by_bin and by_bin[blbl]:
-                        picked.append(by_bin[blbl].pop())
-                        added = True
-                        if len(picked) >= min(samples_per_inst, len(candidates)):
-                            break
-                if not added:
-                    break
+            n_pick = min(samples_per_inst, len(candidates))
+            if sampling == "uniform":
+                picked = [candidates[i] for i in sorted(rng.choice(len(candidates), size=n_pick, replace=False))]
+            else:
+                picked = _stratified_pick(candidates, n_pick, rng)
 
             branch_specs = []
             for (t_b, _, _, a_tea, a_stu, a_2nd, a_rand) in picked:
@@ -796,6 +850,245 @@ def run_e3a_indep_vs_nested(nested_mod, K, indep_p, env, loaded_datasets, device
     return run_e3a_for_arm("Nested", nested_mod, 3, ind_mod, 3, INDEP_TAG, K, env, loaded_datasets, device, samples, seed)
 
 
+
+# ==============================================================================
+# Own-teacher pairs (Fig. 3): every 16-wide student against the model it learned from
+# ==============================================================================
+# (arm, label, role of teacher). Teacher drives the episode; student is scored on the teacher's states.
+#   Nested       : nested pi1        vs nested pi3            (distilled + shares weights)
+#   SeparateKD   : conv. KD d=16     vs independent RL d=64   (distilled, no weight sharing)
+#   Independent  : independent d=16  vs independent RL d=64   (neither; same-regime reference)
+OWN_ARMS = [
+    ("Nested", "Nested π1 (ours)", "#1f77b4", "o", "-"),
+    ("SeparateKD", "Separate-student KD", "#8c564b", "s", "--"),
+    ("Independent", "Independent d=16", "#7f7f7f", "^", ":"),
+]
+OWN_PAIRS = [("Nested", "SeparateKD"), ("SeparateKD", "Independent"), ("Nested", "Independent")]
+
+
+def _inst_rate_ci(df: pd.DataFrame, col: str, seed: int, n_boot: int = 1000) -> Tuple[float, float, float]:
+    """Pooled rate of a 0/1 (or real) column with an instance-level bootstrap CI."""
+    if len(df) == 0:
+        return float("nan"), float("nan"), float("nan")
+    return bootstrap_instance_ci(df.assign(_iid=df["dataset"] + "#" + df["instance_id"].astype(str)),
+                                 "_iid", col, n_boot=n_boot, seed=seed)
+
+
+def _paired_inst_diff(da: pd.DataFrame, db: pd.DataFrame, col: str, seed: int) -> Tuple[float, float, float, int]:
+    """Mean over shared instances of (per-instance mean of `col` in A) - (same in B), with bootstrap CI.
+
+    Arms are rolled out by different teachers, so steps are not shared, but instances are.
+    """
+    ka = da.assign(_iid=da["dataset"] + "#" + da["instance_id"].astype(str)).groupby("_iid")[col].mean()
+    kb = db.assign(_iid=db["dataset"] + "#" + db["instance_id"].astype(str)).groupby("_iid")[col].mean()
+    common = ka.index.intersection(kb.index)
+    if len(common) == 0:
+        return float("nan"), float("nan"), float("nan"), 0
+    d = pd.DataFrame({"iid": common, "diff": (ka.loc[common] - kb.loc[common]).values})
+    m, lo, hi = bootstrap_instance_ci(d, "iid", "diff", n_boot=1000, seed=seed)
+    return m, lo, hi, len(common)
+
+
+def run_own_teacher(
+    nested_mod: MatSchedNet,
+    K: int,
+    pure_p: Path,
+    sepkd_p: Path,
+    indep_p: Path,
+    env,
+    loaded_datasets: Dict[str, tuple],
+    device: torch.device,
+    samples: int,
+    seed: int,
+    sampling: str = "uniform",
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Run the three own-teacher arms. Returns (branched costs, every teacher step, student/teacher gaps)."""
+    missing = [str(x) for x in (pure_p, sepkd_p, indep_p) if not x.exists()]
+    if missing:
+        raise FileNotFoundError("own_teacher needs these checkpoints: " + ", ".join(missing))
+    pure_mod, k1 = load_model(pure_p, device)
+    sepkd_mod, k2 = load_model(sepkd_p, device)
+    indep_mod, k3 = load_model(indep_p, device)
+    if {k1, k2, k3} != {K}:
+        raise ValueError(f"K mismatch: nested={K}, pure_l3={k1}, sep_kd={k2}, indep={k3}")
+
+    # (arm, teacher, teacher level, student, student level, tag)
+    specs = [
+        ("Nested", nested_mod, 3, nested_mod, 1, "pi1"),
+        ("SeparateKD", pure_mod, 3, sepkd_mod, 3, "sepkd16"),
+        ("Independent", pure_mod, 3, indep_mod, 3, "indep16"),
+    ]
+    cost_parts, step_log, gap_rows = [], [], []
+    for arm, t_mod, t_lv, s_mod, s_lv, tag in specs:
+        # Same seed for every arm: identical sampling procedure, only the models differ
+        cost_parts.append(run_e3a_for_arm(arm, t_mod, t_lv, s_mod, s_lv, tag, K, env, loaded_datasets, device,
+                                          samples, seed, sampling=sampling, step_log=step_log))
+        for ds_name, (ds, bl) in loaded_datasets.items():
+            g_s = evaluate_matsched(s_mod, env, ds, bl, batch_size=100, level=s_lv, greedy=True, K=K, device=device)["gap"]
+            g_t = evaluate_matsched(t_mod, env, ds, bl, batch_size=100, level=t_lv, greedy=True, K=K, device=device)["gap"]
+            gap_rows.append({"arm": arm, "dataset": ds_name, "student_gap": g_s, "teacher_gap": g_t})
+        print(f"[OWN] finished arm {arm}")
+
+    df_cost = pd.concat(cost_parts, ignore_index=True)
+    df_cost["worsens"] = (df_cost["delta_student_pct"] > 1e-9).astype(int)
+    df_cost["improves"] = (df_cost["delta_student_pct"] < -1e-9).astype(int)
+    return df_cost, pd.DataFrame(step_log), pd.DataFrame(gap_rows)
+
+
+def summarize_own_teacher(df_cost: pd.DataFrame, df_steps: pd.DataFrame, df_gap: pd.DataFrame,
+                          seed: int) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Per arm x dataset (and 'All'), per-bin agreement, and paired arm differences."""
+    rows = []
+    scopes = [(d, d) for d in df_steps["dataset"].unique()] + [("All", None)]
+    for arm, *_ in OWN_ARMS:
+        for scope, ds in scopes:
+            st = df_steps[(df_steps["arm"] == arm) & ((df_steps["dataset"] == ds) if ds else True)]
+            co = df_cost[(df_cost["arm"] == arm) & ((df_cost["dataset"] == ds) if ds else True)]
+            if len(st) == 0:
+                continue
+            gp = df_gap[(df_gap["arm"] == arm) & ((df_gap["dataset"] == ds) if ds else True)]
+            ag, ag_lo, ag_hi = _inst_rate_ci(st, "agree", seed)
+            conf = st[st["teacher_top1"] >= 0.7]
+            agc, agc_lo, agc_hi = _inst_rate_ci(conf, "agree", seed)
+            dis = st[st["agree"] == 0]
+            sec, sec_lo, sec_hi = _inst_rate_ci(dis, "student_is_second", seed)
+            wo, wo_lo, wo_hi = _inst_rate_ci(co, "worsens", seed)
+            im, _, _ = _inst_rate_ci(co, "improves", seed)
+            dm, dm_lo, dm_hi = _inst_rate_ci(co, "delta_student_pct", seed)
+            rows.append({
+                "arm": arm, "dataset": scope,
+                "n_steps": len(st), "n_confident_steps": len(conf), "n_disagreements": len(dis), "n_branched": len(co),
+                "agree": ag, "agree_lo": ag_lo, "agree_hi": ag_hi,
+                "agree_conf07": agc, "agree_conf07_lo": agc_lo, "agree_conf07_hi": agc_hi,
+                "second_of_disagree": sec, "second_lo": sec_lo, "second_hi": sec_hi,
+                "worsens": wo, "worsens_lo": wo_lo, "worsens_hi": wo_hi, "improves": im,
+                "delta_mean_pct": dm, "delta_lo": dm_lo, "delta_hi": dm_hi,
+                "random_delta_mean_pct": float(co["delta_random_pct"].mean()) if len(co) else float("nan"),
+                "student_gap": float(gp["student_gap"].mean()) if len(gp) else float("nan"),
+                "teacher_gap": float(gp["teacher_gap"].mean()) if len(gp) else float("nan"),
+            })
+    df_sum = pd.DataFrame(rows)
+
+    bin_rows = []
+    for arm, *_ in OWN_ARMS:
+        for scope, ds in scopes:
+            st = df_steps[(df_steps["arm"] == arm) & ((df_steps["dataset"] == ds) if ds else True)]
+            for blbl in CONF_LABELS:
+                sb = st[st["conf_bin"] == blbl]
+                m, lo, hi = _inst_rate_ci(sb, "agree", seed, n_boot=500)
+                bin_rows.append({"arm": arm, "dataset": scope, "conf_bin": blbl, "n_steps": len(sb),
+                                 "agree": m, "ci_low": lo, "ci_high": hi})
+    df_bins = pd.DataFrame(bin_rows)
+
+    pair_rows = []
+    for a, b in OWN_PAIRS:
+        for scope, ds in scopes:
+            sa = df_steps[(df_steps["arm"] == a) & ((df_steps["dataset"] == ds) if ds else True)]
+            sb = df_steps[(df_steps["arm"] == b) & ((df_steps["dataset"] == ds) if ds else True)]
+            ca = df_cost[(df_cost["arm"] == a) & ((df_cost["dataset"] == ds) if ds else True)]
+            cb = df_cost[(df_cost["arm"] == b) & ((df_cost["dataset"] == ds) if ds else True)]
+            for metric, da, db, col in (
+                ("agree", sa, sb, "agree"),
+                ("agree_conf07", sa[sa["teacher_top1"] >= 0.7], sb[sb["teacher_top1"] >= 0.7], "agree"),
+                ("second_of_disagree", sa[sa["agree"] == 0], sb[sb["agree"] == 0], "student_is_second"),
+                ("worsens", ca, cb, "worsens"),
+                ("delta_mean_pct", ca, cb, "delta_student_pct"),
+            ):
+                m, lo, hi, n = _paired_inst_diff(da, db, col, seed)
+                pair_rows.append({"a": a, "b": b, "dataset": scope, "metric": metric,
+                                  "diff_a_minus_b": m, "ci_low": lo, "ci_high": hi, "n_instances": n})
+    return df_sum, df_bins, pd.DataFrame(pair_rows)
+
+
+def plot_own_teacher(df_sum: pd.DataFrame, df_bins: pd.DataFrame, fig_dir: Path) -> None:
+    """Four panels, each student against its own teacher: (i) agreement by teacher confidence,
+    (ii) overall agreement, (iii) % of disagreements that worsen the makespan, (iv) % equal to the
+    teacher's 2nd choice. Bars per dataset; error bars are 95% instance-bootstrap CIs."""
+    if df_sum is None or len(df_sum) == 0:
+        return
+    ds_list = [d for d, _ in DATASETS if d in set(df_sum["dataset"])]
+    fig, axes = plt.subplots(1, 4, figsize=(7.0, 1.9))
+    x_idx = np.arange(len(CONF_LABELS))
+    for arm, lbl, col, mk, ls in OWN_ARMS:
+        b = df_bins[(df_bins["arm"] == arm) & (df_bins["dataset"] == "All")].set_index("conf_bin").reindex(CONF_LABELS)
+        if b["agree"].notna().any():
+            axes[0].plot(x_idx, 100 * b["agree"], marker=mk, linestyle=ls, color=col, label=lbl)
+            axes[0].fill_between(x_idx, 100 * b["ci_low"], 100 * b["ci_high"], color=col, alpha=0.15)
+            sparse = b["n_steps"].fillna(0).to_numpy() < 200  # same threshold as A3
+            if sparse.any():
+                axes[0].plot(x_idx[sparse], 100 * b["agree"].to_numpy()[sparse], marker=mk, linestyle="none",
+                             markerfacecolor="white", markeredgecolor=col, zorder=3)
+    axes[0].set_xticks(x_idx)
+    axes[0].set_xticklabels(CONF_LABELS, rotation=30)
+    axes[0].set_xlabel("Teacher top-1 prob.")
+    axes[0].set_ylabel("%")
+    axes[0].set_title("(i) Same as own teacher", pad=3)
+
+    width = 0.8 / len(OWN_ARMS)
+    xd = np.arange(len(ds_list))
+    for ax, metric, ylab in (
+        (axes[1], "agree", "(ii) Same as own teacher"),
+        (axes[2], "worsens", "(iii) Disagreement worsens"),
+        (axes[3], "second_of_disagree", "(iv) Disagreement = 2nd choice"),
+    ):
+        lo_c = {"agree": "agree_lo", "worsens": "worsens_lo", "second_of_disagree": "second_lo"}[metric]
+        hi_c = {"agree": "agree_hi", "worsens": "worsens_hi", "second_of_disagree": "second_hi"}[metric]
+        for i, (arm, lbl, col, *_rest) in enumerate(OWN_ARMS):
+            r = df_sum[df_sum["arm"] == arm].set_index("dataset").reindex(ds_list)
+            if r[metric].isna().all():
+                continue
+            y = 100 * r[metric].to_numpy()
+            err = np.vstack([y - 100 * r[lo_c].to_numpy(), 100 * r[hi_c].to_numpy() - y])
+            ax.bar(xd + (i - (len(OWN_ARMS) - 1) / 2) * width, y, width, yerr=err, color=col,
+                   error_kw={"elinewidth": 0.6, "capsize": 1.5}, label=lbl)
+        ax.set_xticks(xd)
+        ax.set_xticklabels([d.replace("SD1 ", "").replace("Brandimarte", "Brand.") for d in ds_list], rotation=30)
+        ax.set_title(ylab, pad=3)
+    for ax in axes:
+        ax.grid(alpha=0.25, linewidth=0.4, axis="y")
+    # Legend with each student's mean greedy gap over the evaluated sets
+    handles, labels = axes[0].get_legend_handles_labels()
+    gaps = df_sum[df_sum["dataset"] == "All"].set_index("arm")["student_gap"]
+    labels = [f"{l} (gap {gaps.get(a, float('nan')):.2f}%)" for (a, *_), l in zip(OWN_ARMS, labels)]
+    fig.tight_layout(pad=0.4, w_pad=1.2, rect=(0, 0, 1, 0.84))
+    fig.legend(handles, labels, loc="upper center", ncol=3, frameon=False, bbox_to_anchor=(0.5, 1.0))
+    _save_fig(fig, fig_dir / "own_teacher_pairs")
+
+
+def own_teacher_readme_lines(df_sum: pd.DataFrame, df_pairs: pd.DataFrame) -> List[str]:
+    lab = {a: l for a, l, *_ in OWN_ARMS}
+
+    def pc(x: float, nd: int = 1) -> str:
+        return "–" if pd.isna(x) else f"{100*x:.{nd}f}%"
+
+    L = ["## 5. Own-Teacher Pairs (each 16-wide student vs the model it learned from)\n",
+         "Teacher drives greedily; the student is scored on the teacher's states. Nested: π1 vs nested π3. "
+         "Separate KD: KD d=16 vs independent RL d=64. Independent: standalone d=16 vs independent RL d=64 "
+         "(same-regime reference). Branched disagreements are sampled uniformly.\n",
+         "| Arm | Dataset | Agree [95% CI] | Agree, teacher ≥0.7 | Worsens [95% CI] | Δ makespan | 2nd choice | Student gap | Teacher gap |",
+         "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"]
+    for r in df_sum.itertuples(index=False):
+        L.append(f"| {lab[r.arm]} | {r.dataset} | {pc(r.agree)} [{pc(r.agree_lo)}, {pc(r.agree_hi)}] | "
+                 f"{pc(r.agree_conf07)} (n={r.n_confident_steps}) | {pc(r.worsens)} [{pc(r.worsens_lo)}, {pc(r.worsens_hi)}] | "
+                 f"{r.delta_mean_pct:+.3f}% | {pc(r.second_of_disagree)} | {r.student_gap:.2f}% | {r.teacher_gap:.2f}% |")
+    L += ["", "Paired per-instance differences, all sets pooled (A − B, percentage points; 95% CI):\n",
+          "| A − B | Agree | Agree, teacher ≥0.7 | 2nd choice | Worsens | Δ makespan (pp of %) |",
+          "| :--- | :---: | :---: | :---: | :---: | :---: |"]
+    p = df_pairs[df_pairs["dataset"] == "All"]
+    for a, b in OWN_PAIRS:
+        cells = []
+        for m in ("agree", "agree_conf07", "second_of_disagree", "worsens", "delta_mean_pct"):
+            r = p[(p["a"] == a) & (p["b"] == b) & (p["metric"] == m)]
+            if len(r) == 0:
+                cells.append("–")
+                continue
+            r = r.iloc[0]
+            k = 1.0 if m == "delta_mean_pct" else 100.0
+            cells.append(f"{k*r.diff_a_minus_b:+.2f} [{k*r.ci_low:+.2f}, {k*r.ci_high:+.2f}]")
+        L.append(f"| {lab[a]} − {lab[b]} | " + " | ".join(cells) + " |")
+    L.append("")
+    return L
+
 # ==============================================================================
 # Plotting & Markdown Report
 # ==============================================================================
@@ -905,6 +1198,7 @@ def write_e234_readme(
     df_e3b_sum: Optional[pd.DataFrame],
     df_e2_paired: Optional[pd.DataFrame],
     df_e4_sum: Optional[pd.DataFrame],
+    own_lines: Optional[List[str]] = None,
 ) -> None:
     lines = ["# Mechanistic Analyses E3, E2, and E4\n"]
 
@@ -959,15 +1253,20 @@ def write_e234_readme(
             )
         lines.append("")
 
+    if own_lines:
+        lines.extend(own_lines)
+
     out_md.parent.mkdir(parents=True, exist_ok=True)
     out_md.write_text("\n".join(lines), encoding="utf-8")
 
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", choices=["all", "e3", "e2", "e4", "e3a_indep"], default="all",
+    p.add_argument("--mode", choices=["all", "e3", "e2", "e4", "e3a_indep", "own_teacher"], default="all",
                    help="e3a_indep: only run E3A with the independent d=16 student against the nested pi3 "
-                        "and merge it into the existing results/e3a_sampled_costs.csv")
+                        "and merge it into the existing results/e3a_sampled_costs.csv. "
+                        "own_teacher: nested pi1 vs nested pi3, separate KD d=16 vs independent d=64, "
+                        "independent d=16 vs independent d=64 (all Fig. 3 panels; not part of 'all')")
     p.add_argument("--nested_ckpt", type=str, default="MatSched/checkpoints/exp_v5/sd1_10x5/best.pt")
     p.add_argument("--pure_l3_ckpt", type=str, default="MatSched/checkpoints/exp_v5/abl_pure_l3_10x5/best.pt")
     p.add_argument("--sep_kd_ckpt", type=str, default="MatSched/checkpoints/exp_v5/ctrl_conv_kd_d16_10x5/best.pt")
@@ -976,11 +1275,19 @@ def main() -> None:
     p.add_argument("--e3a_samples", type=int, default=5)
     p.add_argument("--e3b_n", type=int, default=20)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--own_samples", type=int, default=5,
+                   help="own_teacher: disagreement steps branched per instance")
+    p.add_argument("--own_sampling", choices=["uniform", "stratified"], default="uniform",
+                   help="own_teacher: how branched disagreement steps are drawn (uniform = representative rates)")
+    p.add_argument("--max_instances", type=int, default=0,
+                   help="Use only the first N instances of each dataset (0 = all); for quick checks")
     args = p.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     env = make_fjsp_env()
     loaded_datasets = {name: load_fjsp_dataset_and_baseline(rel_p) for name, rel_p in DATASETS}
+    if args.max_instances > 0:
+        loaded_datasets = {k: _truncate_dataset(v, args.max_instances) for k, v in loaded_datasets.items()}
 
     res_dir = REPO_ROOT / "results"
     fig_dir = REPO_ROOT / "figures"
@@ -994,6 +1301,33 @@ def main() -> None:
     nobmix_p = REPO_ROOT / args.no_bmix_ckpt
 
     df_e3a_sum, df_e3b_sum, df_e2_paired, df_e4_sum = None, None, None, None
+    own_lines: Optional[List[str]] = None
+
+    # --- Own-teacher pairs (Fig. 3); standalone mode, keeps the other README sections ---
+    if args.mode == "own_teacher":
+        df_cost, df_steps, df_gap = run_own_teacher(
+            nested_mod, K, pure_p, sepkd_p, indep_p, env, loaded_datasets, device,
+            args.own_samples, args.seed, sampling=args.own_sampling)
+        df_sum, df_bins, df_pairs = summarize_own_teacher(df_cost, df_steps, df_gap, args.seed)
+        df_cost.to_csv(res_dir / "own_teacher_costs.csv", index=False)
+        df_steps.to_csv(res_dir / "own_teacher_steps.csv", index=False)
+        df_gap.to_csv(res_dir / "own_teacher_gaps.csv", index=False)
+        df_sum.to_csv(res_dir / "own_teacher_summary.csv", index=False)
+        df_bins.to_csv(res_dir / "own_teacher_agree_by_bin.csv", index=False)
+        df_pairs.to_csv(res_dir / "own_teacher_paired_diffs.csv", index=False)
+        plot_own_teacher(df_sum, df_bins, fig_dir)
+        own_lines = own_teacher_readme_lines(df_sum, df_pairs)
+        for name in ("e3a_summary.csv", "e3b_summary.csv", "e2_confident_paired.csv", "e4_drift_summary.csv"):
+            f = res_dir / name
+            if f.exists():
+                if name.startswith("e3a"):
+                    df_e3a_sum = pd.read_csv(f)
+                elif name.startswith("e3b"):
+                    df_e3b_sum = pd.read_csv(f)
+                elif name.startswith("e2"):
+                    df_e2_paired = pd.read_csv(f)
+                else:
+                    df_e4_sum = pd.read_csv(f)
 
     # --- E3 ---
     if args.mode in ("all", "e3"):
@@ -1071,7 +1405,11 @@ def main() -> None:
         else:
             print(f"[E4 SKIP] Missing no-B_mix checkpoint: {nobmix_p} (run train step in analysis/run_e234.sh first)")
 
-    write_e234_readme(REPO_ROOT / "analysis" / "README_E234.md", df_e3a_sum, df_e3b_sum, df_e2_paired, df_e4_sum)
+    if own_lines is None and (res_dir / "own_teacher_summary.csv").exists():
+        own_lines = own_teacher_readme_lines(pd.read_csv(res_dir / "own_teacher_summary.csv"),
+                                             pd.read_csv(res_dir / "own_teacher_paired_diffs.csv"))
+    write_e234_readme(REPO_ROOT / "analysis" / "README_E234.md", df_e3a_sum, df_e3b_sum, df_e2_paired, df_e4_sum,
+                      own_lines)
     print("Finished E2/E3/E4 analysis cleanly.")
 
 
