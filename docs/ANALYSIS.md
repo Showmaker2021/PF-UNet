@@ -85,6 +85,14 @@ python -u analysis/run_e234.py --mode e3   # or e2, e4, all
 once before using it. `own_teacher` is standalone (not part of `all`) and keeps the other README
 sections from the CSVs already in `results/`.
 
+`own_teacher` **resumes after a crash**. Each (arm, dataset) piece is saved to
+`results/own_teacher_parts/` as soon as it finishes, and a rerun with the same command skips the
+finished pieces, so an out-of-memory crash loses only the piece in progress. Pieces are reused only
+if they were made with the same checkpoints, `--own_samples`, `--own_sampling`, `--seed` and
+`--max_instances`; otherwise the run stops and names the setting that changed. Add `--own_fresh` to
+discard saved pieces and start over. A resumed run produces byte-identical CSVs to an uninterrupted
+one.
+
 ### Reading the own-teacher result
 
 | Outcome (agreement, worsens, 2nd choice) | Meaning | Claim |
