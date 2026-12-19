@@ -1117,6 +1117,100 @@ def plot_own_teacher(df_sum: pd.DataFrame, df_bins: pd.DataFrame, fig_dir: Path)
     _save_fig(fig, fig_dir / "own_teacher_pairs")
 
 
+def plot_fig3_teacher_decomposition(df_sum: pd.DataFrame, df_bins: pd.DataFrame, df_cost: pd.DataFrame,
+                                    df_pairs: pd.DataFrame, fig_dir: Path) -> None:
+    """Paper Fig. 3: where the nested width-16 policy's advantage comes from.
+
+    (a) Teacher gap and student gap per arm (mean over the evaluated sets): the student's loss
+        relative to its own teacher is similar for nested and separate KD, so the difference
+        between them is mostly the difference between their teachers.
+    (b) Agreement with the own teacher by teacher confidence: separate KD copies its teacher most.
+    (c) % of disagreements that worsen the makespan (teacher finishes the episode), with the same
+        rate for a random action in the same states; paired instance-level differences annotated.
+    """
+    if df_sum is None or len(df_sum) == 0:
+        return
+    allr = df_sum[df_sum["dataset"] == "All"].set_index("arm")
+    arms = [a for a in OWN_ARMS if a[0] in allr.index]
+    short = {"Nested": "Nested", "SeparateKD": "Sep. KD", "Independent": "Indep."}
+    fig, axes = plt.subplots(1, 3, figsize=(7.0, 2.05), gridspec_kw={"width_ratios": [1.05, 1.0, 0.9]})
+
+    # (a) teacher vs student gap
+    ax = axes[0]
+    xs = np.arange(len(arms))
+    w = 0.36
+    top = 0.0
+    for i, (arm, lbl, col, *_r) in enumerate(arms):
+        tg, sg = float(allr.loc[arm, "teacher_gap"]), float(allr.loc[arm, "student_gap"])
+        ax.bar(i - w / 2, tg, w, color=col, alpha=0.35, edgecolor=col, linewidth=0.6, hatch="////")
+        ax.bar(i + w / 2, sg, w, color=col, edgecolor=col, linewidth=0.6)
+        ax.annotate(f"{sg - tg:+.2f}", (i + w / 2, sg), xytext=(0, 1.5), textcoords="offset points",
+                    ha="center", va="bottom", fontsize=6)
+        top = max(top, tg, sg)
+    ax.set_xticks(xs)
+    ax.set_xticklabels([short[a[0]] for a in arms])
+    ax.set_ylim(0, top * 1.55)  # zero baseline: bar heights stay proportional to the gaps
+    ax.set_ylabel("Gap (%), mean over sets")
+    ax.set_title("(a) Teacher vs. 16-wide student", pad=3)
+    from matplotlib.patches import Patch
+    ax.legend(handles=[Patch(facecolor="#bbbbbb", edgecolor="#777777", hatch="////", label="teacher (d=64)"),
+                       Patch(facecolor="#555555", label="student (d=16)")],
+              frameon=False, loc="upper left", fontsize=6)
+
+    # (b) agreement with own teacher by teacher confidence
+    ax = axes[1]
+    x_idx = np.arange(len(CONF_LABELS))
+    for arm, lbl, col, mk, ls in arms:
+        b = df_bins[(df_bins["arm"] == arm) & (df_bins["dataset"] == "All")].set_index("conf_bin").reindex(CONF_LABELS)
+        ax.plot(x_idx, 100 * b["agree"], marker=mk, linestyle=ls, color=col, label=short[arm])
+        ax.fill_between(x_idx, 100 * b["ci_low"], 100 * b["ci_high"], color=col, alpha=0.15)
+    ax.set_xticks(x_idx)
+    ax.set_xticklabels(CONF_LABELS, rotation=30)
+    ax.set_xlabel("Teacher top-1 probability")
+    ax.set_ylabel("Same action as teacher (%)")
+    ax.set_title("(b) Agreement with own teacher", pad=3)
+
+    # (c) harmful disagreements, with a random action in the same states as reference
+    ax = axes[2]
+    for i, (arm, lbl, col, *_r) in enumerate(arms):
+        r = allr.loc[arm]
+        y = 100 * r["worsens"]
+        ax.bar(i, y, 0.6, color=col, yerr=[[y - 100 * r["worsens_lo"]], [100 * r["worsens_hi"] - y]],
+               error_kw={"elinewidth": 0.6, "capsize": 2})
+        c = df_cost[df_cost["arm"] == arm]
+        if len(c):
+            rnd = 100 * float((c["delta_random_pct"] > 1e-9).mean())
+            ax.plot([i - 0.3, i + 0.3], [rnd, rnd], color="#d62728", linestyle="--", linewidth=0.9,
+                    label="random action" if i == 0 else None)
+    pp = df_pairs[(df_pairs["dataset"] == "All") & (df_pairs["metric"] == "worsens")]
+
+    def _note(a: str, b: str) -> str:
+        r = pp[(pp["a"] == a) & (pp["b"] == b)]
+        if len(r) == 0:
+            return ""
+        r = r.iloc[0]
+        sig = "*" if (r.ci_low > 0 or r.ci_high < 0) else " (n.s.)"
+        return f"{short[a]}−{short[b]}: {100 * r.diff_a_minus_b:+.1f} pp{sig}"
+
+    notes = [n for n in (_note("Nested", "SeparateKD"), _note("SeparateKD", "Independent")) if n]
+    ax.text(0.02, 0.98, "\n".join(notes), transform=ax.transAxes, ha="left", va="top", fontsize=5.5)
+    ax.set_xticks(xs)
+    ax.set_xticklabels([short[a[0]] for a in arms])
+    ax.set_ylabel("Disagreements that worsen (%)")
+    ax.set_ylim(0, None)
+    ax.set_title("(c) Harm of a disagreement", pad=3)
+    lo, hi = ax.get_ylim()
+    ax.set_ylim(0, hi * 1.6)
+    ax.legend(frameon=False, loc="upper right", bbox_to_anchor=(1.0, 0.80), fontsize=6)
+
+    for a in axes:
+        a.grid(alpha=0.25, linewidth=0.4, axis="y")
+    handles, labels = axes[1].get_legend_handles_labels()
+    fig.tight_layout(pad=0.4, w_pad=1.0, rect=(0, 0, 1, 0.88))
+    fig.legend(handles, [f"{l}" for l in labels], loc="upper center", ncol=3, frameon=False, bbox_to_anchor=(0.5, 1.0))
+    _save_fig(fig, fig_dir / "fig3_teacher_decomposition")
+
+
 def own_teacher_readme_lines(df_sum: pd.DataFrame, df_pairs: pd.DataFrame) -> List[str]:
     lab = {a: l for a, l, *_ in OWN_ARMS}
 
@@ -1324,11 +1418,13 @@ def write_e234_readme(
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", choices=["all", "e3", "e2", "e4", "e3a_indep", "own_teacher"], default="all",
+    p.add_argument("--mode", choices=["all", "e3", "e2", "e4", "e3a_indep", "own_teacher", "own_teacher_plot"],
+                   default="all",
                    help="e3a_indep: only run E3A with the independent d=16 student against the nested pi3 "
                         "and merge it into the existing results/e3a_sampled_costs.csv. "
                         "own_teacher: nested pi1 vs nested pi3, separate KD d=16 vs independent d=64, "
-                        "independent d=16 vs independent d=64 (all Fig. 3 panels; not part of 'all')")
+                        "independent d=16 vs independent d=64 (all Fig. 3 panels; not part of 'all'). "
+                        "own_teacher_plot: redraw the own-teacher figures from results/own_teacher_*.csv only")
     p.add_argument("--nested_ckpt", type=str, default="MatSched/checkpoints/exp_v5/sd1_10x5/best.pt")
     p.add_argument("--pure_l3_ckpt", type=str, default="MatSched/checkpoints/exp_v5/abl_pure_l3_10x5/best.pt")
     p.add_argument("--sep_kd_ckpt", type=str, default="MatSched/checkpoints/exp_v5/ctrl_conv_kd_d16_10x5/best.pt")
@@ -1346,6 +1442,17 @@ def main() -> None:
     p.add_argument("--max_instances", type=int, default=0,
                    help="Use only the first N instances of each dataset (0 = all); for quick checks")
     args = p.parse_args()
+
+    if args.mode == "own_teacher_plot":
+        res_dir, fig_dir = REPO_ROOT / "results", REPO_ROOT / "figures"
+        df_sum = pd.read_csv(res_dir / "own_teacher_summary.csv")
+        df_bins = pd.read_csv(res_dir / "own_teacher_agree_by_bin.csv")
+        df_cost = pd.read_csv(res_dir / "own_teacher_costs.csv")
+        df_pairs = pd.read_csv(res_dir / "own_teacher_paired_diffs.csv")
+        plot_own_teacher(df_sum, df_bins, fig_dir)
+        plot_fig3_teacher_decomposition(df_sum, df_bins, df_cost, df_pairs, fig_dir)
+        print("[own_teacher_plot] redrew figures/own_teacher_pairs and figures/fig3_teacher_decomposition")
+        return
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     env = make_fjsp_env()
@@ -1391,6 +1498,7 @@ def main() -> None:
         df_bins.to_csv(res_dir / "own_teacher_agree_by_bin.csv", index=False)
         df_pairs.to_csv(res_dir / "own_teacher_paired_diffs.csv", index=False)
         plot_own_teacher(df_sum, df_bins, fig_dir)
+        plot_fig3_teacher_decomposition(df_sum, df_bins, df_cost, df_pairs, fig_dir)
         own_lines = own_teacher_readme_lines(df_sum, df_pairs)
         for name in ("e3a_summary.csv", "e3b_summary.csv", "e2_confident_paired.csv", "e4_drift_summary.csv"):
             f = res_dir / name
