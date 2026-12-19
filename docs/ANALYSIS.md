@@ -78,6 +78,7 @@ bash analysis/run_e234.sh eval_only   # skip that training step
 bash analysis/run_e234.sh e3a_indep   # only add the independent width-16 student to E3A and replot
 bash analysis/run_e234.sh own_teacher # own-teacher pairs (Fig. 3); writes results/own_teacher_*.csv
 python -u analysis/run_e234.py --mode own_teacher --max_instances 5   # quick check on 5 instances/set
+python -u analysis/run_e234.py --mode own_teacher_plot   # redraw its figures from results/own_teacher_*.csv
 python -u analysis/run_e234.py --mode e3   # or e2, e4, all
 ```
 
@@ -102,6 +103,13 @@ one.
 | SeparateKD > Nested | The analysis does not support nesting | Present the analysis as "why distillation helps"; rest the nesting claim on Table 4 |
 
 Judge "≈" by the paired CIs in `own_teacher_paired_diffs.csv` (pooled `All` rows and per dataset).
+
+`figures/fig3_teacher_decomposition` is the paper version. Panels:
+- (a) each arm's teacher gap and student gap, mean over the four sets; the number on the student bar is student − teacher.
+- (b) agreement with the own teacher by teacher confidence.
+- (c) % of disagreements that worsen the makespan, with the rate for a random action in the same states (red dashes) and the paired Nested−KD and KD−Independent differences.
+
+No CIs are drawn on the gaps in (a): they are per-dataset means from one training seed. The Independent arm's "teacher" is the independently trained width-64 model, a reference, not a teacher.
 
 ## Outputs used for the paper figure
 
